@@ -8,9 +8,9 @@
 #include <stdexcept>
 
 #include "gufo/ext/continuation.hpp"
+#include "q35/family/text/chat_template.hpp"
 #include "gufo/ext/speculative_verifier.hpp"
 #include "q35/family/hip_common/attention_policy.hpp"
-#include "q35/family/text/chat_template.hpp"
 
 namespace strycast::models::qwen {
 

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include "q35/family/control_tokens/control_tokens.hpp"
 #include <gufo/ext/sampling.hpp>
 #include <limits>
 #include <optional>
@@ -16,7 +17,6 @@
 #include <utility>
 #include <vector>
 
-#include "q35/family/control_tokens/control_tokens.hpp"
 #include "q35/model/hip/dflash.hpp"
 
 namespace strycast::hip {

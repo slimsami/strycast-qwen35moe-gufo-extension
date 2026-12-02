@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include "q35/family/text/tokenizer.hpp"
 #include "q35/family/config/model_config.hpp"
 #include <memory>
 #include <optional>
@@ -18,7 +19,6 @@
 #include <vector>
 
 #include "q35/family/hip_common/continuation_hooks.hpp"
-#include "q35/family/text/tokenizer.hpp"
 #include "q35/model/forward.hpp"
 #include "q35/model/generator.hpp"
 #include "q35/model/state.hpp"
@@ -29,14 +29,15 @@
 #include <hipblas/hipblas.h>
 
 #include <gufo/ext/experimental/hip_graph_decode_executor.hpp>
+#include <gufo/ext/experimental/state_memory.hpp>
+#include "q35/family/kernels/ops/token.hpp"
+#include "q35/family/vision/device_input.hpp"
 
 #include "q35/family/hip_common/execution_policy.hpp"
 #include "q35/family/hip_common/sparse_attention_plan.hpp"
 #include "q35/family/kernels/ops/attention.hpp"
 #include "q35/family/kernels/ops/gemm.hpp"
 #include "q35/family/kernels/ops/ssm.hpp"
-#include "q35/family/kernels/ops/token.hpp"
-#include "q35/family/vision/device_input.hpp"
 #include "q35/model/hip/prompt_hidden_buffer.hpp"
 
 namespace strycast::hip {
@@ -327,11 +328,19 @@ template<typename T>
   return pointer == nullptr ? nullptr : pointer + offset;
 }
 
+/// Queue a pitched Qwen KV transfer within each operand's backing pages.
+void CopyKvRows(void* destination, std::size_t dst_pitch, const void* source,
+                std::size_t src_pitch, std::size_t width, std::size_t rows,
+                hipMemcpyKind kind, hipStream_t stream);
+
 /// Preallocated, zero-allocation GPU execution arena on gfx1151.
 class QwenGpuArena {
 public:
   /// Rows of one prompt pass, or the context when it is shorter.
   static constexpr std::uint32_t kMaxPromptBatch = 4096;
+  /// K/V rows backed past the frontier: tile-rounded attention reads and
+  /// the next steps' writes.
+  static constexpr std::size_t kKvTileRows = 2048;
 
   explicit QwenGpuArena(
       const core::ModelConfig& config, std::uint32_t max_context = 4096,
@@ -399,6 +408,8 @@ public:
   float* d_ssm_kq_scales{nullptr};
   float* d_ssm_alpha_beta{nullptr};
   float* d_logits{nullptr};
+  // K and V planes of [layer][position][width], one of the two per policy.
+  // Both point into kv_region_, backed as positions are written.
   void* d_attention_kv_f16{nullptr};
   /// Opt-in block-sparse prefill attention (STRYCAST_SPARSE_ATTN): per-layer
   /// key min/max bounds, per-tile block lists, and how many keys the bounds
@@ -454,6 +465,11 @@ public:
   [[nodiscard]] std::uint32_t GetMaxContext() const noexcept {
     return max_context_;
   }
+  /// Backs the K/V rows of positions below `end`, plus a tile of rows past
+  /// it, before they are written or read; maps further ahead on the page
+  /// pool's thread. Every writer calls it first, cache restores included.
+  /// Throws std::bad_alloc when no memory is left.
+  void EnsureKvRows(std::uint32_t end);
   [[nodiscard]] std::size_t GetAttentionKvPlaneElements() const noexcept {
     // Qwen27B reaches 2^32 elements per plane at context 262144.
     return static_cast<std::size_t>(config_.FullAttentionLayerCount()) *
@@ -493,6 +509,24 @@ public:
       QwenExecutionPolicy policy);
   [[nodiscard]] static std::size_t RecurrentStateBytes(
       const core::ModelConfig& config, QwenExecutionPolicy policy);
+  /// The state of one arena the core allocates (mem::SessionState): the
+  /// attention K/V, one region whose segments are FP16 planes
+  /// [layer][position][width] or FP32 planes [layer][head][position][dim],
+  /// buffer 0. Recurrent state stays the arena's own: it swaps between two
+  /// buffers for replay (RecurrentStateBytes).
+  [[nodiscard]] static strycast::mem::StateDeclaration DeclareState(
+      const core::ModelConfig& config, std::uint32_t max_context,
+      QwenExecutionPolicy policy);
+  /// Attention K/V bytes at `max_context` (DeclareState): the demand-mapped
+  /// part of EstimateMemoryUsage().
+  [[nodiscard]] static std::size_t KvBytes(const core::ModelConfig& config,
+                                           std::uint32_t max_context,
+                                           QwenExecutionPolicy policy);
+  /// The account of this arena's K/V region (shared session state, #715).
+  [[nodiscard]] const std::shared_ptr<strycast::mem::StateAccount>& state_account()
+      const noexcept {
+    return account_;
+  }
   [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const;
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       std::uint32_t valid_context) const;
@@ -521,6 +555,10 @@ private:
   [[nodiscard]] bool AllocateSsmReplayLog();
 
   core::ModelConfig config_;
+  /// The declared state (DeclareState); account_ and kv_region_ are its.
+  std::unique_ptr<strycast::mem::SessionState> state_;
+  std::shared_ptr<strycast::mem::StateAccount> account_;
+  std::shared_ptr<strycast::mem::Region> kv_region_;
   std::uint32_t max_context_;
   std::uint32_t max_batch_;
   QwenExecutionPolicy policy_;
@@ -711,6 +749,10 @@ public:
   [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
       const core::ModelConfig& config, std::uint32_t max_context,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
+  [[nodiscard]] const std::shared_ptr<strycast::mem::StateAccount>& state_account()
+      const noexcept {
+    return arena_.state_account();
+  }
   [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const;
   void SetCancellationCheck(std::function<bool()> check) {
     cancellation_check_ = std::move(check);
@@ -721,6 +763,13 @@ public:
   /// layers have finished; other sessions may decode there on their own
   /// executors. One group, or an empty `yield`, restores unsplit passes.
   void SetPrefillYield(std::size_t groups, std::function<void()> yield);
+  /// Yields before the given ascending `layers` of each following prompt
+  /// pass instead; layer zero yields before the pass's first layer.
+  void SetPrefillYieldLayers(std::vector<std::uint32_t> layers,
+                             std::function<void()> yield);
+  /// Estimated milliseconds of one prompt pass of `rows` rows on gfx1151, for
+  /// spreading layer groups over passes of different widths.
+  [[nodiscard]] double PrefillPassCost(std::size_t rows) const;
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       std::uint32_t valid_context) const;
   void ConfigureVision(

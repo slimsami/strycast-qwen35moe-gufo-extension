@@ -50,7 +50,7 @@ __device__ __forceinline__ float Materialize(float v) {
 /// (ds_bpermute). Only the transport differs, so reductions stay bitwise;
 /// every lane must be active, as the shuffle's callers already require.
 __device__ __forceinline__ int XorLane(int v, int offset) {
-#if defined(__gfx1151__)
+#if defined(__gfx1150__) || defined(__gfx1151__)
   switch (offset) {
     case 1:
       return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, false);
@@ -2715,8 +2715,7 @@ __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 }
 
-// BF16 fragments carry the same sixteen 16-bit lanes.
-using v16bf = __attribute__((ext_vector_type(16))) __bf16;
+using v16bf = __attribute__((ext_vector_type(16))) short;
 
 __device__ __forceinline__ v8f WmmaBf16(v16h a, v16h b, v8f c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
@@ -4009,7 +4008,9 @@ template<bool First>
 __global__ void VerificationCandidateTileKernel(
     const float* logits, GreedyPenaltyRows penalties,
     const std::uint32_t* input, std::uint32_t* output, std::uint32_t size,
-    std::uint32_t vocab, std::uint32_t stride) {
+    std::uint32_t vocab, std::uint32_t stride,
+    const std::uint32_t* allowed_masks = nullptr, std::uint32_t mask_stride = 0,
+    std::uint32_t mask_active = 0) {
   using Sort = hipcub::BlockRadixSort<float, kThreads, 4, std::uint32_t>;
   __shared__ Sort::TempStorage scratch;
   __shared__ unsigned excluded[kMtpCandidateTile / 32];
@@ -4051,8 +4052,15 @@ __global__ void VerificationCandidateTileKernel(
     auto id = i < size ? (First ? i : input[std::size_t(row) * stride + i])
                        : UINT32_MAX;
     if constexpr (First) {
-      if ((excluded[offset / 32] >> (offset % 32)) & 1U)
+      if ((excluded[offset / 32] >> (offset % 32)) & 1U) {
         id = UINT32_MAX;
+      } else if (id < vocab && allowed_masks != nullptr &&
+                 ((mask_active >> row) & 1U) != 0U) {
+        const auto word =
+            allowed_masks[std::size_t(row) * mask_stride + (id >> 5)];
+        if (((word >> (id & 31U)) & 1U) == 0U)
+          id = UINT32_MAX;
+      }
     }
     const float value =
         id < vocab ? logits[std::size_t(row) * vocab + id] : -INFINITY;
@@ -9561,7 +9569,10 @@ std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab) {
 void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,
                             std::uint32_t* ids, std::uint32_t* scratch_ids,
                             sampling::LogitCandidate* out, std::uint32_t rows,
-                            std::uint32_t vocab, hipStream_t stream) {
+                            std::uint32_t vocab, hipStream_t stream,
+                            const std::uint32_t* allowed_masks,
+                            std::uint32_t mask_stride,
+                            std::uint32_t mask_active) {
   if (!logits || !ids || !scratch_ids || !out || !vocab || !rows || rows > 7)
     throw std::invalid_argument("invalid verification candidate shape");
   const auto stride = MtpCandidateWorkspaceSize(vocab);
@@ -9569,8 +9580,9 @@ void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,
   auto size = vocab;
   auto blocks = tiles(size);
   VerificationCandidateTileKernel<true>
-      <<<dim3(blocks, rows), kThreads, 0, stream>>>(logits, penalties, nullptr,
-                                                    ids, size, vocab, stride);
+      <<<dim3(blocks, rows), kThreads, 0, stream>>>(
+          logits, penalties, nullptr, ids, size, vocab, stride, allowed_masks,
+          mask_stride, mask_active);
   auto* source = ids;
   auto* destination = scratch_ids;
   while (blocks > 1) {

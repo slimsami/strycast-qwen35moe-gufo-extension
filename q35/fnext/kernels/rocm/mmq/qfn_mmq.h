@@ -40,6 +40,10 @@ int q35_mmq_moe_vec(int weight_type, const void* W, const float* X_f32,
                     int n_experts, int n_expert_used, hipStream_t stream,
                     const void* W_b = nullptr, float* out_b = nullptr);
 
+// Q4_K dense projection (the MTP draft head) of 1-8 caller-quantized rows.
+int q35_mmq_q4_K_dense_vec_preq(const void* W, const void* X_q8, float* out,
+                                int M, int N, int K, hipStream_t stream);
+
 // Q4_K/Q5_K/Q8_0/IQ3_S/IQ4_NL/IQ4_XS gate/up for 1–8 tokens, with the SwiGLU
 // result in out.
 // Q4_K, IQ3_S and IQ4_XS also accept up to 64 independent rows, grouped by

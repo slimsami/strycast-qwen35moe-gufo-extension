@@ -24,12 +24,12 @@
 #include <vector>
 
 #include "gufo/ext/crypto.hpp"
-#include "gufo/ext/text.hpp"
 #include "q35/family/control_tokens/control_tokens.hpp"
 #include "q35/family/text/chat_template.hpp"
 #include "q35/family/text/tokenizer.hpp"
 #include "q35/family/vision/encoder.hpp"
 #include "q35/family/vision/prompt.hpp"
+#include "gufo/ext/text.hpp"
 #include "q35/fnext/bench_yarn.hpp"
 #include "q35/fnext/engine.hpp"
 #include "q35/fnext/rope_scaling.hpp"
@@ -450,7 +450,7 @@ int RunQwen38FlashNextBenchmarkImpl(
       std::vector<double> runs;
       // A full aligned prefix already warms the same chunk shapes and GEMM
       // plans. Other shapes still need an untimed pass before measurement.
-      const auto chunk = model->PrefillCapacity();
+      const auto chunk = model->PlannedChunk();
       const bool warm_prefix = chunk > 0 && depth >= chunk &&
                                depth % chunk == 0 && prompt_length > 0 &&
                                prompt_length % chunk == 0;

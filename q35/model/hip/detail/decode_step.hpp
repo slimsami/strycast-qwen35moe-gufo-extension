@@ -4,9 +4,9 @@
 
 #include <cstdint>
 
-#include "q35/family/kernels/ops/ssm.hpp"
 #include "q35/family/text/tokenizer.hpp"
 #include "q35/family/vision/device_input.hpp"
+#include "q35/family/kernels/ops/ssm.hpp"
 
 namespace strycast::models {
 struct QwenModelWeights;

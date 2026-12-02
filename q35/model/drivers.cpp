@@ -23,14 +23,14 @@
 #include <vector>
 
 #include "gufo/ext/crypto.hpp"
-#include "gufo/ext/text.hpp"
-#include "q35/family/config/qwen_config.hpp"
 #include "q35/family/control_tokens/control_tokens.hpp"
-#include "q35/family/hip_common/execution_policy.hpp"
 #include "q35/family/text/chat_template.hpp"
 #include "q35/family/text/tokenizer.hpp"
 #include "q35/family/vision/encoder.hpp"
 #include "q35/family/vision/prompt.hpp"
+#include "gufo/ext/text.hpp"
+#include "q35/family/config/qwen_config.hpp"
+#include "q35/family/hip_common/execution_policy.hpp"
 #include "q35/model/generator.hpp"
 #include "q35/model/hip/dflash.hpp"
 #include "q35/model/hip/executor.hpp"
@@ -677,6 +677,7 @@ int RunQwenBenchmarkImpl(
           dflash_verifier->RestoreSnapshot(*prepared_draft);
       }
       HIP_CHECK(hipDeviceSynchronize());
+      return 0;
     };
 
     for (const std::size_t p_len : opt.n_prompts) {
@@ -695,6 +696,7 @@ int RunQwenBenchmarkImpl(
                                              static_cast<std::uint32_t>(depth));
         }
         HIP_CHECK(hipDeviceSynchronize());
+        return 0;
       };
       restore_depth();
       prefill();

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <gufo/ext/draft_backend.hpp>
+#include "q35/family/text/tokenizer.hpp"
 #include <limits>
 #include <memory>
 #include <optional>
@@ -12,7 +13,6 @@
 #include <string>
 #include <vector>
 
-#include "q35/family/text/tokenizer.hpp"
 #include "q35/model/hip/executor.hpp"
 #include "q35/model/mtp_draft_vocab.hpp"
 #include "q35/model/mtp_reference.hpp"

@@ -4,12 +4,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "q35/family/text/tokenizer.hpp"
 #include <gufo/ext/gguf_reader.hpp>
 #include <optional>
 #include <string>
 #include <vector>
 
-#include "q35/family/text/tokenizer.hpp"
 #include "q35/model/state.hpp"
 
 namespace strycast::speculative {

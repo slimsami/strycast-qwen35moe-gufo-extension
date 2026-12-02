@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <functional>
 #include <gufo/ext/draft_backend.hpp>
+#include "q35/family/draft_vocab/draft_vocab.hpp"
+#include "q35/family/text/tokenizer.hpp"
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/prompt_lookup.hpp>
 #include <limits>
@@ -16,8 +18,6 @@
 #include <string_view>
 #include <vector>
 
-#include "q35/family/draft_vocab/draft_vocab.hpp"
-#include "q35/family/text/tokenizer.hpp"
 #include "q35/model/dflash_policy.hpp"
 #include "q35/model/dflash_weights.hpp"
 #include "q35/model/hip/executor.hpp"

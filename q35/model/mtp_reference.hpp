@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "q35/family/text/tokenizer.hpp"
 #include <gufo/ext/gguf_reader.hpp>
 #include <memory>
 #include <optional>
@@ -11,7 +12,6 @@
 #include <string>
 #include <vector>
 
-#include "q35/family/text/tokenizer.hpp"
 #include "q35/model/ssm.hpp"
 #include "q35/model/state.hpp"
 
