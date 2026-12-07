@@ -6,8 +6,8 @@
 #include <cstdint>
 #include <span>
 
-#include <gufo/ext/gguf_reader.hpp>
 #include "q35/family/hip_common/rope.hpp"
+#include <gufo/ext/gguf_reader.hpp>
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_fp16.h>

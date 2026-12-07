@@ -2,7 +2,6 @@
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
-#include <openssl/evp.h>
 
 #include <algorithm>
 #include <array>
@@ -17,6 +16,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include <gufo/ext/crypto.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/experimental/host_allocations.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
@@ -434,7 +434,7 @@ struct Encoder::Impl {
         reader->GetMetadataFloat32(
             "clip.vision.attention.layer_norm_epsilon") != 1e-6F) {
       throw std::invalid_argument(
-          "vision sidecar does not match the Qwen3.8 model");
+          "vision sidecar does not match the Qwen model");
     }
     for (const auto key : {"clip.vision.image_mean", "clip.vision.image_std"}) {
       const auto* value = reader->FindMetadata(key);
@@ -610,27 +610,14 @@ std::shared_ptr<Encoder> Encoder::Open(const std::filesystem::path& target,
 }
 const std::string& Encoder::identity() const {
   std::call_once(impl_->identity_once, [&] {
-    // Hash the complete projector once. OpenSSL uses the CPU's SHA
+    // Hash the complete projector once. The hasher uses the CPU's SHA
     // instructions, avoiding seconds of scalar hashing on the first image.
-    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(
-        EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    if (!hash || EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) != 1)
-      throw std::runtime_error("cannot initialize vision fingerprint");
+    crypto::Sha256Hasher hash;
     for (const auto& region : impl_->reader->GetMappedRegions()) {
-      if (EVP_DigestUpdate(hash.get(), region.data, region.size) != 1)
-        throw std::runtime_error("cannot hash vision projector");
+      hash.Update(std::span(static_cast<const std::uint8_t*>(region.data),
+                            region.size));
     }
-    std::array<unsigned char, 32> digest{};
-    unsigned length = 0;
-    if (EVP_DigestFinal_ex(hash.get(), digest.data(), &length) != 1 ||
-        length != digest.size())
-      throw std::runtime_error("cannot finish vision fingerprint");
-    constexpr std::string_view hex = "0123456789abcdef";
-    impl_->identity.reserve(digest.size() * 2);
-    for (const auto byte : digest) {
-      impl_->identity.push_back(hex[byte >> 4]);
-      impl_->identity.push_back(hex[byte & 15]);
-    }
+    impl_->identity = hash.FinishHex();
   });
   return impl_->identity;
 }

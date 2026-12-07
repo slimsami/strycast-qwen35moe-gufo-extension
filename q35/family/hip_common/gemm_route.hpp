@@ -55,7 +55,7 @@ struct QwenGemmFormatCapabilities {
 };
 
 /// Static format capability metadata. Runtime byte geometry remains owned by
-/// quant::QuantizedRowBytes/EncodedSizeBytes; this descriptor only states the
+/// core::QuantizedRowBytes/EncodedSizeBytes; this descriptor only states the
 /// logical block alignment required before a route can be selected.
 [[nodiscard]] constexpr QwenGemmFormatCapabilities DescribeQwenGemmFormat(
     core::GgmlType type) noexcept {
@@ -85,7 +85,7 @@ struct QwenGemmFormatCapabilities {
     case core::GgmlType::kQ6_K:
     case core::GgmlType::kQ8_K:
       return {.quantized = true,
-              .block_elements = ::strycast::quant::QuantizedBlockElements(type),
+              .block_elements = ::strycast::core::QuantizedBlockElements(type),
               .cpu_direct = true,
               .hip_decode_direct = true,
               .hip_prefill_direct = true};

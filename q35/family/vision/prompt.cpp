@@ -7,9 +7,10 @@
 #include <stdexcept>
 #include <string_view>
 
-#include <gufo/ext/crypto.hpp>
 #include "q35/family/control_tokens/control_tokens.hpp"
 #include "q35/family/vision/image_cache.hpp"
+#include <gufo/ext/crypto.hpp>
+#include "q35/core/model/prompt_too_long.hpp"
 
 namespace strycast::models::qwen::vision {
 namespace {
@@ -300,11 +301,17 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
   tok_options.parse_special_tokens = true;
   const auto append = [&](std::size_t begin, std::size_t end) {
     auto tokens = tokenization::QwenChatTemplate::EncodeRendered(
-        tokenizer, *rendered, begin, end, content_spans, tok_options);
+        tokenizer, *rendered, begin, end, content_spans, tok_options,
+        options.dialect);
     if (tokens.size() > max_context - prompt.tokens.size()) {
-      throw std::length_error(
+      // Tokenization stops at the first part that overflows, so the count is
+      // a lower bound. The scheduler rejects a prompt that fills the context.
+      throw core::PromptTooLong(
+          prompt.tokens.size() + tokens.size(),
+          max_context == 0 ? 0 : max_context - 1,
           "prompt exceeds the " + std::to_string(max_context) +
-          "-token context; increase --context or shorten the conversation");
+              "-token context; increase --context or shorten the "
+              "conversation");
     }
     prompt.tokens.insert(prompt.tokens.end(), tokens.begin(), tokens.end());
   };
@@ -335,7 +342,9 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
                            pixels->width / kResizeFactor};
       const auto count = std::size_t{grid.height} * grid.width;
       if (count > max_context - prompt.tokens.size()) {
-        throw std::length_error("image tokens exceed model context");
+        throw core::PromptTooLong(prompt.tokens.size() + count,
+                                  max_context == 0 ? 0 : max_context - 1,
+                                  "image tokens exceed model context");
       }
       HashU32(identity, grid.offset);
       HashU32(identity, grid.height);
@@ -353,7 +362,7 @@ Prompt Prepare(const tokenization::QwenTokenizer& tokenizer,
   // Encode only the mutable suffix; never decode or resize images twice.
   const auto suffix = tokenization::QwenChatTemplate::EncodeRendered(
       tokenizer, *rendered, stable_prefix_bytes, rendered->size(),
-      content_spans, tok_options);
+      content_spans, tok_options, options.dialect);
   if (suffix.size() > prompt.tokens.size() ||
       !std::ranges::equal(suffix, std::span(prompt.tokens).last(suffix.size())))
     throw std::logic_error("Qwen stable prefix is not a token boundary");

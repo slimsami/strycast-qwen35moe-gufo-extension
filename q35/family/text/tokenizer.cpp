@@ -22,10 +22,10 @@
 #include <utility>
 #include <vector>
 
-#include <gufo/ext/gguf_reader.hpp>
-#include <gufo/ext/json.hpp>
 #include "q35/family/control_tokens/control_tokens.hpp"
 #include "q35/family/text/chat_template.hpp"
+#include <gufo/ext/gguf_reader.hpp>
+#include <gufo/ext/json.hpp>
 
 namespace strycast::tokenization {
 
@@ -233,18 +233,26 @@ std::size_t Qwen35ContractionEnd(std::string_view text,
   return offset;
 }
 
-std::size_t Qwen35PieceEnd(std::string_view text, std::size_t offset) {
+// The split after NFC. Qwen3.5 words are `[\p{L}\p{M}]+`; Qwen3's are
+// `\p{L}+`, so with `marks_in_words` false a combining mark is no word
+// character and falls to the punctuation branch, as in the Qwen3 pattern.
+std::size_t Qwen35PieceEnd(std::string_view text, std::size_t offset,
+                           bool marks_in_words = true) {
+  const auto word = [marks_in_words](UChar32 value) noexcept {
+    return marks_in_words ? IsUnicodeLetterOrMark(value)
+                          : IsUnicodeLetter(value);
+  };
   if (const std::size_t contraction = Qwen35ContractionEnd(text, offset);
       contraction != offset) {
     return contraction;
   }
 
   const Utf8CodePoint first = DecodeUtf8(text, offset);
-  if (IsUnicodeLetterOrMark(first.value)) {
+  if (word(first.value)) {
     std::size_t end = offset + first.length;
     while (end < text.size()) {
       const Utf8CodePoint next = DecodeUtf8(text, end);
-      if (!IsUnicodeLetterOrMark(next.value)) {
+      if (!word(next.value)) {
         break;
       }
       end += next.length;
@@ -255,11 +263,11 @@ std::size_t Qwen35PieceEnd(std::string_view text, std::size_t offset) {
   if (!IsNewline(first.value) && !IsUnicodeLetter(first.value) &&
       !IsUnicodeNumber(first.value) && offset + first.length < text.size()) {
     const Utf8CodePoint next = DecodeUtf8(text, offset + first.length);
-    if (IsUnicodeLetterOrMark(next.value)) {
+    if (word(next.value)) {
       std::size_t end = offset + first.length + next.length;
       while (end < text.size()) {
         const Utf8CodePoint letter = DecodeUtf8(text, end);
-        if (!IsUnicodeLetterOrMark(letter.value)) {
+        if (!word(letter.value)) {
           break;
         }
         end += letter.length;
@@ -275,20 +283,19 @@ std::size_t Qwen35PieceEnd(std::string_view text, std::size_t offset) {
   std::size_t punctuation_start = offset;
   if (first.value == ' ' && offset + first.length < text.size()) {
     const Utf8CodePoint next = DecodeUtf8(text, offset + first.length);
-    if (!IsUnicodeWhitespace(next.value) &&
-        !IsUnicodeLetterOrMark(next.value) && !IsUnicodeNumber(next.value)) {
+    if (!IsUnicodeWhitespace(next.value) && !word(next.value) &&
+        !IsUnicodeNumber(next.value)) {
       punctuation_start += first.length;
     }
   }
   const Utf8CodePoint punctuation = DecodeUtf8(text, punctuation_start);
-  if (!IsUnicodeWhitespace(punctuation.value) &&
-      !IsUnicodeLetterOrMark(punctuation.value) &&
+  if (!IsUnicodeWhitespace(punctuation.value) && !word(punctuation.value) &&
       !IsUnicodeNumber(punctuation.value)) {
     std::size_t end = punctuation_start;
     while (end < text.size()) {
       const Utf8CodePoint next = DecodeUtf8(text, end);
-      if (IsUnicodeWhitespace(next.value) ||
-          IsUnicodeLetterOrMark(next.value) || IsUnicodeNumber(next.value)) {
+      if (IsUnicodeWhitespace(next.value) || word(next.value) ||
+          IsUnicodeNumber(next.value)) {
         break;
       }
       end += next.length;
@@ -346,6 +353,11 @@ bool IsSpecialTokenName(std::string_view t) noexcept {
 constexpr std::string_view kQwen35SplitRegex =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 
+// The Qwen3 split, as in Qwen3-Reranker-0.6B's tokenizer.json: words are
+// letters only, so Qwen35PieceEnd runs without marks in words.
+constexpr std::string_view kQwen3SplitRegex =
+    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+
 bool IsNullOr(const json::Value* value, auto&& accepted) {
   return value == nullptr || value->is_null() || accepted(*value);
 }
@@ -367,13 +379,21 @@ bool IsPlainByteLevel(const json::Value& value) {
          IsFalse(value.find("use_regex"));
 }
 
-// Only the Qwen3.5 normalization and split are implemented; any other would
-// encode differently from the reference tokenizer.
+// Only the NFC normalization with the Qwen3.5 or Qwen3 split, and Qwen4's
+// pipeline (no normalization, the Qwen3.5 split, ignore_merges), are
+// implemented; any other would encode differently from the reference
+// tokenizer.
 std::optional<std::string> UnsupportedTokenizerJsonPipeline(
-    const json::Value& root) {
+    const json::Value& root, bool* qwen3_split, bool* qwen4) {
+  // The caller has checked that `model` is a BPE object.
+  const json::Value& model = *root.find("model");
   const json::Value* normalizer = root.find("normalizer");
-  if (normalizer == nullptr || !HasType(*normalizer, "NFC") ||
-      normalizer->size() != 1) {
+  const json::Value* ignore_merges = model.find("ignore_merges");
+  *qwen4 = (normalizer == nullptr || normalizer->is_null()) &&
+           ignore_merges != nullptr && ignore_merges->is_bool() &&
+           ignore_merges->as_bool();
+  if (!*qwen4 && (normalizer == nullptr || !HasType(*normalizer, "NFC") ||
+                  normalizer->size() != 1)) {
     return "tokenizer.json normalizer is not NFC";
   }
   const json::Value* pre = root.find("pre_tokenizer");
@@ -390,9 +410,13 @@ std::optional<std::string> UnsupportedTokenizerJsonPipeline(
   const json::Value* regex =
       pattern != nullptr ? pattern->find("Regex") : nullptr;
   if (regex == nullptr || !regex->is_string() ||
-      regex->str() != kQwen35SplitRegex ||
+      (regex->str() != kQwen35SplitRegex && regex->str() != kQwen3SplitRegex) ||
       split.member_str("behavior") != "Isolated" ||
       !IsFalse(split.find("invert"))) {
+    return "tokenizer.json split is not the Qwen3.5 or Qwen3 pattern";
+  }
+  *qwen3_split = regex->str() == kQwen3SplitRegex;
+  if (*qwen4 && *qwen3_split) {
     return "tokenizer.json split is not the Qwen3.5 pattern";
   }
   if (!IsPlainByteLevel(stages->items()[1])) {
@@ -402,7 +426,6 @@ std::optional<std::string> UnsupportedTokenizerJsonPipeline(
       !IsNullOr(root.find("post_processor"), IsPlainByteLevel)) {
     return "tokenizer.json decoder or post-processor is not byte level";
   }
-  const json::Value& model = *root.find("model");
   const auto empty_string = [](const json::Value& v) {
     return v.is_string() && v.str().empty();
   };
@@ -413,7 +436,7 @@ std::optional<std::string> UnsupportedTokenizerJsonPipeline(
       !IsNullOr(model.find("continuing_subword_prefix"), empty_string) ||
       !IsNullOr(model.find("end_of_word_suffix"), empty_string) ||
       !IsFalse(model.find("byte_fallback")) ||
-      !IsFalse(model.find("ignore_merges"))) {
+      (!*qwen4 && !IsFalse(model.find("ignore_merges")))) {
     return "tokenizer.json BPE options are not the defaults";
   }
   return std::nullopt;
@@ -449,7 +472,10 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromTokenizerJson(
   if (added != nullptr && !added->is_array()) {
     return fail("tokenizer.json added_tokens is not an array");
   }
-  if (auto unsupported = UnsupportedTokenizerJsonPipeline(root)) {
+  bool qwen3_split = false;
+  bool qwen4 = false;
+  if (auto unsupported =
+          UnsupportedTokenizerJsonPipeline(root, &qwen3_split, &qwen4)) {
     return fail(std::move(*unsupported));
   }
   // Every id addresses an embedding row: below `vocab_size` when it is given,
@@ -566,7 +592,9 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromTokenizerJson(
   if (tokenizer == nullptr) {
     return nullptr;
   }
-  tokenizer->pre_tokenizer_ = PreTokenizer::kQwen35;
+  tokenizer->pre_tokenizer_ = qwen4         ? PreTokenizer::kQwen4
+                              : qwen3_split ? PreTokenizer::kQwen3
+                                            : PreTokenizer::kQwen35;
   // As the official GGUF metadata: <|endoftext|> is both BOS and padding.
   if (tokenizer->endoftext_token_id_ != kInvalidTokenId) {
     tokenizer->bos_token_id_ = tokenizer->endoftext_token_id_;
@@ -619,9 +647,13 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
       QwenChatTemplate::IsOrnithTemplate(chat_template);
   tokenizer->qwen38_reasoning_template_ =
       QwenChatTemplate::IsQwen38ReasoningTemplate(chat_template);
-  if (reader.GetMetadataString("tokenizer.ggml.pre") ==
-      std::optional<std::string_view>{"qwen35"}) {
+  // Qwen4 keeps the Qwen3.5 vocabulary and split, but its reference encoder
+  // (tiktoken) applies no Unicode normalization.
+  if (const auto pre = reader.GetMetadataString("tokenizer.ggml.pre");
+      pre == std::optional<std::string_view>{"qwen35"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kQwen35;
+  } else if (pre == std::optional<std::string_view>{"qwen4"}) {
+    tokenizer->pre_tokenizer_ = PreTokenizer::kQwen4;
   }
 
   if (auto eos = reader.GetMetadataUint32("tokenizer.ggml.eos_token_id")) {
@@ -870,14 +902,15 @@ std::vector<TokenId> QwenTokenizer::BpeMergeChunk(
 }
 
 std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
-  if (pre_tokenizer_ != PreTokenizer::kQwen35) {
+  if (pre_tokenizer_ == PreTokenizer::kNone) {
     return BpeMergeChunk(text);
   }
 
   // Qwen's tokenizer.json normalizes each non-special span before applying
   // its Unicode split regex. ASCII needs neither conversion nor allocation.
   std::string normalized;
-  if (std::ranges::any_of(text,
+  if (pre_tokenizer_ != PreTokenizer::kQwen4 &&
+      std::ranges::any_of(text,
                           [](unsigned char byte) { return byte >= 0x80; })) {
     UErrorCode status = U_ZERO_ERROR;
     const auto* nfc = icu::Normalizer2::getNFCInstance(status);
@@ -897,10 +930,26 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
   std::unordered_map<std::string_view, std::vector<TokenId>> pieces;
   if (text.size() >= 1024)
     pieces.reserve(128);
+  // Qwen4 (tiktoken, tokenizer.json ignore_merges) emits a piece that is a
+  // vocabulary entry as that entry, even where no merge chain reaches it.
+  std::string whole;
   std::size_t offset = 0;
   while (offset < text.size()) {
-    const std::size_t end = Qwen35PieceEnd(text, offset);
+    const std::size_t end =
+        Qwen35PieceEnd(text, offset, pre_tokenizer_ != PreTokenizer::kQwen3);
     const auto piece = text.substr(offset, end - offset);
+    if (pre_tokenizer_ == PreTokenizer::kQwen4 && piece.size() > 1) {
+      whole.clear();
+      for (const unsigned char byte : piece)
+        whole += ByteToGpt2Utf8(byte);
+      if (const auto found = token_to_id_.find(whole);
+          found != token_to_id_.end() &&
+          !is_special_token_.contains(found->second)) {
+        tokens.push_back(found->second);
+        offset = end;
+        continue;
+      }
+    }
     if (text.size() >= 1024 && piece.size() > 1 && piece.size() <= 64) {
       if (const auto found = pieces.find(piece); found != pieces.end()) {
         tokens.insert(tokens.end(), found->second.begin(), found->second.end());

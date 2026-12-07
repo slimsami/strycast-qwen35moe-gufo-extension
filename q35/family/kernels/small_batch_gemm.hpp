@@ -10,8 +10,8 @@
 #include <limits>
 #include <type_traits>
 
-#include "q35/core/hip/occupancy.hpp"
 #include "q35/family/hip_common/quant_ops.hpp"
+#include "q35/core/hip/occupancy.hpp"
 
 namespace strycast::hip {
 

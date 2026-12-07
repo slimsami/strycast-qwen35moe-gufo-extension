@@ -10,8 +10,8 @@
 #include <string_view>
 #include <vector>
 
-#include <gufo/ext/image.hpp>
 #include "q35/family/text/chat_template.hpp"
+#include <gufo/ext/image.hpp>
 
 namespace strycast::models::qwen::vision {
 

@@ -12,11 +12,11 @@
 #include <cstdlib>
 #include <type_traits>
 
-#include <gufo/ext/experimental/hip_utils.hpp>
-#include <gufo/ext/experimental/ggml_dequant.hpp>
 #include "q35/family/hip_common/attention_policy.hpp"
 #include "q35/family/kernels/ops/gemm.hpp"
 #include "q35/family/kernels/small_batch_gemm.hpp"
+#include <gufo/ext/experimental/hip_utils.hpp>
+#include <gufo/ext/experimental/ggml_dequant.hpp>
 
 namespace strycast::hip {
 

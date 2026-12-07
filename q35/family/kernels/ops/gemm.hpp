@@ -7,8 +7,8 @@
 #include <memory>
 #include <string>
 
-#include <gufo/ext/gguf_reader.hpp>
 #include "q35/family/hip_common/gemm_route.hpp"
+#include <gufo/ext/gguf_reader.hpp>
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>

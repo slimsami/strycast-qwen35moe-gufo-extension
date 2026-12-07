@@ -44,6 +44,15 @@ int q35_mmq_moe_vec(int weight_type, const void* W, const float* X_f32,
 int q35_mmq_q4_K_dense_vec_preq(const void* W, const void* X_q8, float* out,
                                 int M, int N, int K, hipStream_t stream);
 
+// One caller-quantized row of the Q4_K draft head through its two-bit
+// sketch (mul_mat_vec_q4k_sketch_dispatch): rows within `margin` of the
+// largest sketch logit get the exact q35_mmq_q4_K_dense_vec_preq logit.
+int q35_mmq_q4_K_sketch_vec_preq(const void* codes, const void* scales,
+                                 const float* row_scales, const void* W,
+                                 const void* X_q8, float* out,
+                                 uint32_t* counters, int M, int K, float margin,
+                                 hipStream_t stream);
+
 // Q4_K/Q5_K/Q8_0/IQ3_S/IQ4_NL/IQ4_XS gate/up for 1–8 tokens, with the SwiGLU
 // result in out.
 // Q4_K, IQ3_S and IQ4_XS also accept up to 64 independent rows, grouped by
