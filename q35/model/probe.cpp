@@ -52,7 +52,7 @@ bool WeightFormatsSupported(const core::GgufReader& reader,
 bool ProbeQwenGguf(const core::GgufReader& reader) {
   const auto architecture =
       reader.GetMetadataString("general.architecture").value_or("");
-  if (architecture == "deepseek4" || architecture == "qwen4exp") {
+  if (architecture == "qwen4exp") {
     return false;
   }
   // Qwen3.6-35B-A3B and Ornith-1.5-122B share the hybrid runner with routed

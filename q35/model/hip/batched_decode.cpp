@@ -9,11 +9,11 @@
 #include <string_view>
 #include <vector>
 
-#include "qfn_mmq.h"
 #include "q35/family/hip_common/attention_policy.hpp"
 #include "q35/family/kernels/ops.hpp"
 #include "q35/family/kernels/ops/moe.hpp"
 #include "q35/family/kernels/verify_gemm_27b.hpp"
+#include "q35/family/qwen4exp_mmq/qwen4exp_mmq.h"
 #include "q35/model/hip/detail/decode_step.hpp"
 #include "q35/model/hip/executor.hpp"
 #include "q35/model/modules/moe.hpp"
@@ -183,12 +183,12 @@ void LaunchMoeFfn(const models::QwenLayerWeights& layer,
         moe.gate_e.data(), expert_ff, hidden, slots, n_used, stream);
   }
   if (IsMoeMmqVecType(view.down_exps.type)) {
-    if (q35_mmq_moe_vec(static_cast<int>(view.down_exps.type),
-                        view.down_exps.data, moe.gate_e.data(), moe.ids.data(),
-                        moe.down_e.data(), static_cast<int>(hidden),
-                        static_cast<int>(expert_ff), static_cast<int>(slots),
-                        static_cast<int>(n_experts), 1, stream, nullptr,
-                        nullptr) != 0) {
+    if (q35_mmq_moe_vec(
+            static_cast<int>(view.down_exps.type), view.down_exps.data,
+            moe.gate_e.data(), moe.ids.data(), moe.down_e.data(),
+            static_cast<int>(hidden), static_cast<int>(expert_ff),
+            static_cast<int>(slots), static_cast<int>(n_experts), 1, stream,
+            nullptr, nullptr) != 0) {
       throw std::runtime_error("MoE down expert projection failed");
     }
   } else {

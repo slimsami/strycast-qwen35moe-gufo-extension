@@ -13,14 +13,14 @@
 #include "q35/family/kernels/ops/moe.hpp"
 #include "q35/family/kernels/ops/prefill_fp16.hpp"
 #include "q35/family/kernels/ops/routed_f16.hpp"
+#include "q35/family/qwen4exp_engine/rocm/kernels.hpp"
 #include "q35/model/hip/executor.hpp"
 #include "q35/model/modules/moe.hpp"
-#include "q35/fnext/kernels/rocm/kernels.hpp"
 
 namespace strycast::hip {
 namespace {
 
-namespace routed = models::qwen38_flash_next::rocm;
+namespace routed = models::qwen4exp::rocm;
 
 /// Host side of the routed F16 expert path: the per-expert counts come back
 /// once per layer to size the (expert, token tile) map, as in the Flash-Next

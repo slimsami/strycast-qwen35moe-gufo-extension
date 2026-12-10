@@ -16,8 +16,8 @@
 #include <utility>
 #include <vector>
 
-#include "qfn_mmq.h"
 #include "q35/family/kernels/ops/gemm.hpp"
+#include "q35/family/qwen4exp_mmq/qwen4exp_mmq.h"
 #include "q35/family/text/chat_template.hpp"
 #include "q35/model/hip/executor.hpp"
 

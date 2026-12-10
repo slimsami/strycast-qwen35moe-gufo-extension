@@ -14,13 +14,13 @@
 #include <utility>
 #include <vector>
 
-#include "qfn_mmq.h"
 #include "q35/family/hip_common/attention_policy.hpp"
 #include "q35/family/kernels/ops.hpp"
 #include "q35/family/kernels/ops/moe.hpp"
+#include "q35/family/qwen4exp_engine/rocm/kernels.hpp"
+#include "q35/family/qwen4exp_mmq/qwen4exp_mmq.h"
 #include "q35/model/hip/mtp.hpp"
 #include "q35/model/hip/mtp/detail/allocation.hpp"
-#include "q35/fnext/kernels/rocm/kernels.hpp"
 
 namespace strycast::hip {
 namespace {
@@ -313,8 +313,7 @@ void QwenMtpGpuExecutor::Allocate() {
   allocate_scratch(d_feedback_hidden_, hidden);
   allocate_scratch(d_logits_, config.vocab_size);
   const std::size_t candidate_workspace =
-      models::qwen38_flash_next::rocm::MtpCandidateWorkspaceSize(
-          config.vocab_size);
+      models::qwen4exp::rocm::MtpCandidateWorkspaceSize(config.vocab_size);
   allocate_scratch(d_candidates_, candidate_workspace);
   allocate_scratch(d_candidate_scratch_, candidate_workspace);
   // The attention cache is request state, not scratch.
@@ -415,10 +414,8 @@ QwenGpuMemoryUsage QwenMtpGpuExecutor::EstimateMemoryUsage(
   add(hidden, sizeof(float));
   add(hidden, sizeof(float));
   add(config.vocab_size, sizeof(float));
-  add(2 *
-          std::size_t{
-              models::qwen38_flash_next::rocm::MtpCandidateWorkspaceSize(
-                  config.vocab_size)},
+  add(2 * std::size_t{models::qwen4exp::rocm::MtpCandidateWorkspaceSize(
+              config.vocab_size)},
       sizeof(std::uint32_t));
   add(detail::DecodeAttentionScratchElements(config.num_attention_heads,
                                              config.head_dim),
@@ -935,9 +932,8 @@ std::span<const float> QwenMtpGpuExecutor::CopyLastLogits() {
   return h_logits_;
 }
 
-models::qwen38_flash_next::MtpCandidateLogits
-QwenMtpGpuExecutor::TopCandidates() {
-  namespace qfn = models::qwen38_flash_next;
+models::qwen4exp::MtpCandidateLogits QwenMtpGpuExecutor::TopCandidates() {
+  namespace qfn = models::qwen4exp;
   const std::uint32_t vocab = model_->GetConfig().vocab_size;
   auto* scores = reinterpret_cast<float*>(d_candidates_ + qfn::kMtpCandidates);
   qfn::rocm::MtpTopCandidates(d_logits_, d_candidates_, d_candidate_scratch_,

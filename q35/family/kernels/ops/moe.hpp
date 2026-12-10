@@ -48,8 +48,8 @@ void LaunchMoeEpilogue(const float* expert_out, const float* weights,
                        float* out, std::uint32_t n_tokens, std::uint32_t n_used,
                        std::uint32_t dim, hipStream_t stream = nullptr);
 
-/// Expert formats the MMQ gated vector kernel (q35_mmq_moe_gated_vec) covers
-/// for decode-sized row counts.
+/// Expert formats the MMQ gated vector kernel (q35_mmq_moe_gated_vec)
+/// covers for decode-sized row counts.
 [[nodiscard]] constexpr bool IsMoeMmqGatedVecType(
     core::GgmlType type) noexcept {
   return type == core::GgmlType::kQ4_K || type == core::GgmlType::kQ5_K ||

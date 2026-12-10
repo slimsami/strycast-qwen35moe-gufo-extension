@@ -11,7 +11,7 @@
 #include <cstdlib>
 
 #if defined(GUFO_QWEN_HAVE_QFN_MMQ)
-#include "qfn_mmq.h"
+#include "q35/family/qwen4exp_mmq/qwen4exp_mmq.h"
 #endif
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/experimental/dispatch_telemetry.hpp>

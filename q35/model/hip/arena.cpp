@@ -19,9 +19,9 @@
 #include <type_traits>
 #include <utility>
 
-#include "qfn_mmq.h"
 #include "q35/family/hip_common/attention_policy.hpp"
 #include "q35/family/kernels/ops/gemm.hpp"
+#include "q35/family/qwen4exp_mmq/qwen4exp_mmq.h"
 #include "q35/model/hip/executor.hpp"
 
 namespace strycast::hip {
@@ -586,8 +586,9 @@ strycast::mem::StateDeclaration QwenGpuArena::DeclareState(
 std::size_t QwenGpuArena::KvBytes(const core::ModelConfig& config,
                                   std::uint32_t max_context,
                                   QwenExecutionPolicy policy) {
-  return DeclareState(config, max_context, policy)
-      .ContextBytes(strycast::mem::StateBytes::kSize);
+  const auto count = strycast::mem::DemandMapped() ? strycast::mem::StateBytes::kPages
+                                               : strycast::mem::StateBytes::kSize;
+  return DeclareState(config, max_context, policy).ContextBytes(count);
 }
 
 std::size_t QwenGpuArena::RecurrentStateBytes(const core::ModelConfig& config,
@@ -632,7 +633,13 @@ std::size_t QwenGpuArena::SnapshotPayloadBytes(
       2 * QwenKvRowBytes(policy_.kv_cache_storage,
                          static_cast<std::size_t>(config_.num_key_value_heads) *
                              config_.head_dim));
-  return GetMemoryUsage().request_state_bytes - unused;
+  // A snapshot copies bytes, not pages: request_state_bytes counts the K/V in
+  // whole pages where state is demand-mapped (#1668), so size it exactly here.
+  const std::size_t state =
+      CheckedSum(DeclareState(config_, max_context_, policy_)
+                     .ContextBytes(strycast::mem::StateBytes::kSize),
+                 RecurrentStateBytes(config_, policy_));
+  return state - unused;
 }
 
 void CopyKvRows(void* destination, std::size_t dst_pitch, const void* source,

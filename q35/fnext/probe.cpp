@@ -11,7 +11,8 @@
 #include <optional>
 #include <string>
 
-#include "q35/fnext/weights.hpp"
+#include "q35/family/qwen4exp_model/weights.hpp"
+#include "q35/fnext/traits.hpp"
 
 namespace strycast::models::qwen38_flash_next {
 
@@ -72,16 +73,17 @@ bool ProbeFlashNextGguf(const core::GgufReader& reader) {
     layer_formats[layer][role] = tensor.type;
   }
   // The loader diagnoses missing experts; only complete layers are checked.
-  return std::all_of(
-      layer_formats.begin(), layer_formats.end(), [](const auto& entry) {
-        const auto& formats = entry.second;
-        return !formats[0] || !formats[1] || !formats[2] ||
-               IqExpertFormatsSupported(*formats[0], *formats[1], *formats[2]);
-      });
+  return std::all_of(layer_formats.begin(), layer_formats.end(),
+                     [](const auto& entry) {
+                       const auto& formats = entry.second;
+                       return !formats[0] || !formats[1] || !formats[2] ||
+                              qwen4exp::IqExpertFormatsSupported(
+                                  *formats[0], *formats[1], *formats[2]);
+                     });
 }
 
 std::optional<sampling::TextSamplingDefaults> FlashNextSamplingDefaults() {
-  return sampling::PresetDefaults(sampling::TextModelPreset::kQwen38);
+  return Traits().SamplingDefaults();
 }
 
 std::optional<sampling::TextSamplingDefaults> FlashNextSamplingDefaults(
