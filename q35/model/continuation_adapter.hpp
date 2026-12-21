@@ -19,6 +19,10 @@ struct ContinuationFrontier {
   std::vector<float> logits;
   bool published{};
   std::vector<tokenization::TokenId> pending;
+  // A selection change whose reset the slot refused. The plan already
+  // changed, so a retried install, even through a new binding, sees no change
+  // and must still reset. A successful Invalidate clears it.
+  bool reset_selection{};
 };
 
 // Slots own the same QwenGpuExecutor used by serving, and at most one draft:
@@ -43,6 +47,8 @@ public:
   // A next-token frontier with logits from the last executed position. A
   // partial-prefill restore carries a placeholder token without logits.
   [[nodiscard]] bool HasDecodeFrontier(const cache::Slot&) const;
+  // The rows the slot's last write or restore committed.
+  [[nodiscard]] cache::Rows CommittedPosition(const cache::Slot&) const;
   void BeginPrefill(cache::Slot&);
   void FinishPrefill(cache::Slot&) noexcept;
   void RollbackPrefill(cache::Slot&);

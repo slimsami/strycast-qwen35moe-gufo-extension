@@ -8,6 +8,10 @@
 #include "gufo/ext/text.hpp"
 #include "q35/model/dflash_policy.hpp"
 
+namespace strycast::core {
+struct ModelConfig;
+}
+
 namespace strycast::hip {
 class QwenGpuModel;
 class QwenDFlashGpuModel;
@@ -16,6 +20,12 @@ class QwenDFlashGpuModel;
 namespace strycast::models::qwen {
 
 #if defined(ENGINE_ENABLE_HIP)
+/// Widest fully fitting verifier, or the widest shared fit. The claim uses the
+/// ordinary replay ring.
+std::optional<std::uint32_t> FitVerifierRows(
+    const core::ModelConfig&, std::size_t sessions,
+    const ext::TextRunnerResourceClaim& ordinary);
+
 std::shared_ptr<ext::TextModelRunner> CreateQwenTextRunner(
     const ext::TextRunnerOptions& options, std::string* error);
 

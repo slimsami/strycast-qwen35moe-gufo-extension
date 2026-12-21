@@ -50,6 +50,7 @@ struct Conversion {
 /// The trunk and the optional MTP block as one traversal's output.
 struct Uploaded {
   DeviceTensor token_embd;
+  DeviceTensor q8_token_embd;
   DeviceTensor output;
   DeviceTensor output_q6k;
   DeviceMixer hc_head;
@@ -78,6 +79,8 @@ struct Uploader {
   std::uint64_t measured{0};
   /// Mapped GGUF regions indexed by `shard_base + t.shard`.
   std::span<const core::GgufMappedRegion> shards{};
+  /// Also encodes a BF16 token embedding as Q8_0 (Uploaded::q8_token_embd).
+  bool q8_token_embd{false};
 
   [[nodiscard]] bool Measuring() const noexcept { return weights == nullptr; }
 
@@ -356,6 +359,35 @@ struct Uploader {
           }
           continue;
         }
+        if (t.type == core::GgmlType::kIQ4_XS) {
+          // Strycast: UD-IQ4_XS (Dynamic 3.1) stores the token embedding as
+          // IQ4_XS. A 136-byte superblock holds an F16 d, the two high bits
+          // and four low bits of eight 6-bit sub-scales, then per K32 block
+          // 16 bytes of nibble pairs as in IQ4_NL. Each K32 block becomes a
+          // Q8_0 block with scale d * (ls - 32) and the IQ4_NL code book's
+          // int8 values; only that F16 scale product can round.
+          for (std::size_t b = 0; b < blocks_per_row; ++b) {
+            const std::uint8_t* q = in + (b / 8) * 136;
+            const std::size_t ib = b % 8;
+            std::uint16_t high = 0;
+            std::memcpy(&high, q + 2, 2);
+            const int ls = ((q[4 + ib / 2] >> (4 * (ib % 2))) & 0x0F) |
+                           (((high >> (2 * ib)) & 3) << 4);
+            _Float16 d16;
+            std::memcpy(&d16, q, 2);
+            const auto scale = static_cast<_Float16>(
+                static_cast<float>(d16) * static_cast<float>(ls - 32));
+            std::uint8_t* o = out + b * kBlockBytes;
+            std::memcpy(o, &scale, 2);
+            auto* qs = reinterpret_cast<std::int8_t*>(o + 2);
+            const std::uint8_t* codes = q + 8 + 16 * ib;
+            for (std::size_t j = 0; j < 16; ++j) {
+              qs[j] = quant::kValuesIq4Nl[codes[j] & 0x0F];
+              qs[j + 16] = quant::kValuesIq4Nl[codes[j] >> 4];
+            }
+          }
+          continue;
+        }
         if (t.type == core::GgmlType::kQ5_K) {
           quant::DequantizeQ5_K(in, values.data(), t.cols);
         } else if (t.type == core::GgmlType::kBF16) {
@@ -395,7 +427,8 @@ struct Uploader {
     }
   }
 
-  /// A tensor in a format the kernels do not decode (IQ4_NL token embedding,
+  /// A tensor in a format the kernels do not decode (IQ4_NL or IQ4_XS token
+  /// embedding,
   /// Q6_K output head or routed experts), re-encoded as Q8_0 on the
   /// host. IQ4_NL is exact in Q8_0: both are 32-element blocks with one F16
   /// scale, and the IQ4_NL code book is int8. Q6_K rounds once more, and so
@@ -406,7 +439,8 @@ struct Uploader {
     if (t.empty() || !ok || RejectFormat(t)) {
       return {};
     }
-    if (t.type != core::GgmlType::kIQ4_NL && t.type != core::GgmlType::kQ6_K &&
+    if (t.type != core::GgmlType::kIQ4_NL &&
+        t.type != core::GgmlType::kIQ4_XS && t.type != core::GgmlType::kQ6_K &&
         t.type != core::GgmlType::kQ5_K &&
         !(bf16 && t.type == core::GgmlType::kBF16 && t.cols % 32 == 0)) {
       return Copy(t);
@@ -586,15 +620,17 @@ struct Uploader {
                           DeviceTensor& hidden) {
     if (t.empty() || !ok || RejectFormat(t))
       return;
-    // A Q5_K block (the model file's own) is re-encoded as Q8_0 first.
-    const bool reencode = t.type == core::GgmlType::kQ5_K;
+    // A Q5_K or Q6_K block (the model file's own) is re-encoded as Q8_0 first.
+    const bool reencode =
+        t.type == core::GgmlType::kQ5_K || t.type == core::GgmlType::kQ6_K;
     const auto combined = reencode ? CopyAsQ8_0(t) : Copy(t);
     if (!ok || (!Measuring() && !stager.Finish(error))) {
       Fail("MTP projection upload failed");
       return;
     }
-    const std::size_t row_bytes =
-        (reencode ? t.cols / 32 * 34 : t.SizeBytes() / t.rows) / 2;
+    const std::size_t combined_bytes =
+        reencode ? t.rows * (t.cols / 32) * 34 : t.SizeBytes();
+    const std::size_t row_bytes = (combined_bytes / t.rows) / 2;
     const std::size_t part_bytes = row_bytes * t.rows;
     for (std::uint32_t part = 0; part < 2; ++part) {
       auto& dst = part == 0 ? embedding : hidden;
@@ -624,7 +660,7 @@ struct Uploader {
     }
     std::erase(allocations, combined.data);
     (void)hipFree(combined.data);
-    bytes -= t.SizeBytes() + kTailMargin;
+    bytes -= combined_bytes + kTailMargin;
   }
 
   /// Uploads matrices of one type stacked along rows; every input shares
@@ -645,27 +681,28 @@ struct Uploader {
     std::size_t size = 0;
     const core::GgmlType type = (*parts.begin())->type;
     const bool widen = type == core::GgmlType::kBF16;
-    // A Q5_K stack (the draft block's query, key and value rows of the
-    // UD-Q4_K_XL file) is re-encoded as one Q8_0 tensor, which is what each
-    // part takes on its own. Stacking them lets the draft block keep the
-    // fused projection and its cache-only catch-up.
-    const bool q5_stack = type == core::GgmlType::kQ5_K;
+    // A Q5_K or Q6_K stack (the draft block's query, key and value rows) is
+    // re-encoded as one Q8_0 tensor, which is what each part takes on its own.
+    // Stacking them lets the draft block keep the fused projection and its
+    // cache-only catch-up.
+    const bool k_stack =
+        type == core::GgmlType::kQ5_K || type == core::GgmlType::kQ6_K;
     for (const TensorRef* t : parts) {
       if (RejectFormat(*t))
         return d;
       if (t->empty() || t->type != type || t->cols != (*parts.begin())->cols ||
           (type != core::GgmlType::kF32 && type != core::GgmlType::kQ8_0 &&
-           !q5_stack && !widen) ||
-          (q5_stack && t->experts != 1)) {
+           !k_stack && !widen) ||
+          (k_stack && t->experts != 1)) {
         Fail(
-            "stacked upload needs F32, BF16, Q8_0 or single-expert Q5_K "
+            "stacked upload needs F32, BF16, Q8_0 or single-expert Q5_K/Q6_K "
             "tensors of one shape");
         return d;
       }
       rows += t->rows;
-      size += widen      ? t->rows * t->cols * sizeof(float)
-              : q5_stack ? t->rows * (t->cols / 32) * 34
-                         : t->SizeBytes();
+      size += widen     ? t->rows * t->cols * sizeof(float)
+              : k_stack ? t->rows * (t->cols / 32) * 34
+                        : t->SizeBytes();
     }
     void* ptr = nullptr;
     if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
@@ -677,7 +714,7 @@ struct Uploader {
       bytes += size + kTailMargin;
       std::size_t offset = 0;
       for (const TensorRef* t : parts) {
-        if (q5_stack) {
+        if (k_stack) {
           std::vector<std::uint8_t> host(t->rows * (t->cols / 32) * 34);
           EncodeRowsAsQ8(*t, host.data());
           ReleaseTensorPages(*t);
@@ -712,7 +749,7 @@ struct Uploader {
         offset += t->SizeBytes();
       }
     }
-    if ((type == core::GgmlType::kQ8_0 && !expand_q8) || q5_stack) {
+    if ((type == core::GgmlType::kQ8_0 && !expand_q8) || k_stack) {
       if (Measuring()) {
         return d;
       }
@@ -808,17 +845,18 @@ struct Uploader {
     d.hc_attn = Mixer(l.hc_attn);
     d.hc_ffn = Mixer(l.hc_ffn);
     // Projections of one input are stacked into one Q8_0 GEMV where the
-    // quantization allows; otherwise they stay separate. Q5_K parts (the
-    // UD-Q4_K_XL draft block) are re-encoded as one Q8_0 stack.
+    // quantization allows; otherwise they stay separate. Q5_K / Q6_K parts
+    // (the draft block) are re-encoded as one Q8_0 stack.
     const auto stackable = [](std::initializer_list<const TensorRef*> parts) {
       const core::GgmlType type = (*parts.begin())->type;
-      if (type != core::GgmlType::kQ8_0 && type != core::GgmlType::kQ5_K) {
+      const bool k_quant =
+          type == core::GgmlType::kQ5_K || type == core::GgmlType::kQ6_K;
+      if (type != core::GgmlType::kQ8_0 && !k_quant) {
         return false;
       }
       for (const TensorRef* t : parts) {
         if (t->empty() || t->format_state != nullptr || t->type != type ||
-            t->cols != (*parts.begin())->cols ||
-            (type == core::GgmlType::kQ5_K && t->experts != 1)) {
+            t->cols != (*parts.begin())->cols || (k_quant && t->experts != 1)) {
           return false;
         }
       }
@@ -856,8 +894,8 @@ struct Uploader {
     d.indexer_k = Projection(l.indexer_k);
     d.indexer_q_norm = Copy(l.indexer_q_norm);
     d.indexer_k_norm = Copy(l.indexer_k_norm);
-    d.ple_key = Copy(l.ple_key);
-    d.ple_value = Copy(l.ple_value);
+    d.ple_key = Projection(l.ple_key);
+    d.ple_value = Projection(l.ple_value);
     d.ple_norm_key = Copy(l.ple_norm_key);
     d.ple_norm_query = Copy(l.ple_norm_query);
     d.ple_norm_conv = Copy(l.ple_norm_conv);
@@ -885,6 +923,10 @@ struct Uploader {
   Uploaded Model(const ModelWeights& w, const MtpWeights* mtp,
                  std::uint32_t trunk_shards, const MixerHeads& heads) {
     Uploaded u;
+    // The DFlash2 drafter embeds Q8_0 rows; the trunk keeps its BF16 rows.
+    if (q8_token_embd && w.token_embd.type == core::GgmlType::kBF16 &&
+        w.token_embd.experts == 1 && w.token_embd.cols % 32 == 0)
+      u.q8_token_embd = CopyAsQ8_0(w.token_embd, /*bf16=*/true);
     u.token_embd = CopyAsQ8_0(w.token_embd);
     const bool tied =
         w.output.format_state == nullptr && w.output.data == w.token_embd.data;
@@ -919,9 +961,9 @@ DeviceModel::~DeviceModel() {
   }
 }
 
-bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
-                                std::vector<std::int32_t> specials,
-                                std::string* error_msg) {
+bool DeviceModel::SetDraftVocab(
+    std::uint32_t prefix_rows, std::vector<std::int32_t> specials,
+    std::vector<std::vector<std::int32_t>> extension, std::string* error_msg) {
   const auto fail = [&](const std::string& message) {
     if (error_msg != nullptr)
       *error_msg = message;
@@ -933,11 +975,85 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
     return fail("draft vocabulary needs a row-addressable output head");
   if (prefix_rows == 0 || prefix_rows >= head.rows)
     return fail("draft vocabulary prefix must leave rows out");
+  if (specials.size() >= draft_table_rows())
+    return fail("draft table must leave rows after its special tokens");
   for (const auto id : specials) {
     if (id < static_cast<std::int32_t>(prefix_rows) ||
         static_cast<std::uint32_t>(id) >= head.rows)
       return fail("draft special tokens must lie above the prefix");
   }
+  std::vector<std::int32_t> ids_host;
+  std::vector<std::uint32_t> offsets{0};
+  for (const auto& group : extension) {
+    for (const auto id : group) {
+      if (id < static_cast<std::int32_t>(prefix_rows) ||
+          static_cast<std::uint32_t>(id) >= head.rows)
+        return fail("draft extension tokens must lie above the prefix");
+      ids_host.push_back(id);
+    }
+    offsets.push_back(static_cast<std::uint32_t>(ids_host.size()));
+  }
+  if (!ids_host.empty()) {
+    // Extended tables score these rows in place (Executor::DraftTableLogits).
+    // Like the prefix below, a Q8_0 head's rows are requantized to Q4_K:
+    // half the bytes per draft step, and only acceptance can change.
+    const std::size_t count = ids_host.size();
+    const std::size_t row_bytes = output_row_bytes();
+    const bool q4k = head.type == core::GgmlType::kQ8_0 && head.cols % 256 == 0;
+    const std::size_t stored_row_bytes =
+        q4k ? std::size_t{head.cols / 256} * 144 : row_bytes;
+    const std::size_t rows_bytes = count * stored_row_bytes + kTailMargin;
+    const std::size_t ids_bytes = count * sizeof(std::int32_t);
+    void* rows = nullptr;
+    void* ids = nullptr;
+    if (hipMalloc(&rows, rows_bytes) != hipSuccess)
+      return fail("device allocation failed for the draft extension");
+    allocations_.push_back(rows);
+    if (hipMalloc(&ids, ids_bytes) != hipSuccess)
+      return fail("device allocation failed for the draft extension");
+    allocations_.push_back(ids);
+    bytes_ += rows_bytes + ids_bytes;
+    void* gathered = rows;
+    if (q4k && hipMalloc(&gathered, count * row_bytes) != hipSuccess)
+      return fail("device allocation failed for the draft extension");
+    // One copy per run of consecutive IDs.
+    for (std::size_t i = 0; i < count;) {
+      std::size_t run = 1;
+      while (i + run < count &&
+             ids_host[i + run] == ids_host[i] + static_cast<std::int32_t>(run))
+        ++run;
+      if (hipMemcpyAsync(static_cast<std::uint8_t*>(gathered) + i * row_bytes,
+                         static_cast<const std::uint8_t*>(head.data) +
+                             static_cast<std::size_t>(ids_host[i]) * row_bytes,
+                         run * row_bytes, hipMemcpyDeviceToDevice,
+                         nullptr) != hipSuccess) {
+        if (gathered != rows)
+          (void)hipFree(gathered);
+        return fail("draft extension row copy failed");
+      }
+      i += run;
+    }
+    if (q4k)
+      QuantizeQ8_0ToQ4K(gathered, rows, static_cast<std::uint32_t>(count),
+                        head.cols, nullptr);
+    auto* tail = static_cast<std::uint8_t*>(rows) + rows_bytes - kTailMargin;
+    const bool uploaded =
+        hipMemsetAsync(tail, 0, kTailMargin, nullptr) == hipSuccess &&
+        hipMemcpyAsync(ids, ids_host.data(), ids_bytes, hipMemcpyHostToDevice,
+                       nullptr) == hipSuccess &&
+        hipStreamSynchronize(nullptr) == hipSuccess;
+    if (gathered != rows)
+      (void)hipFree(gathered);
+    if (!uploaded)
+      return fail("draft extension upload failed");
+    draft_extension_.rows = static_cast<std::uint8_t*>(rows);
+    draft_extension_.ids = static_cast<const std::int32_t*>(ids);
+    draft_extension_.count = static_cast<std::uint32_t>(count);
+    draft_extension_.type = q4k ? core::GgmlType::kQ4_K : head.type;
+    draft_extension_.row_bytes = stored_row_bytes;
+  }
+  draft_extension_.offsets = std::move(offsets);
+
   draft_output_ = head;
   draft_output_.rows = prefix_rows;
   if (head.type == core::GgmlType::kQ8_0 && head.cols % 256 == 0) {
@@ -1019,7 +1135,8 @@ void WidenBF16(const std::uint16_t* src, float* dst,
 std::unique_ptr<DeviceModel> DeviceModel::Upload(const ModelWeights& w,
                                                  const MtpWeights* mtp,
                                                  qx::WeightSource& source,
-                                                 std::string* error_msg) {
+                                                 std::string* error_msg,
+                                                 bool q8_token_embd) {
   const auto trunk = source.Regions(false);
   std::vector<core::GgufMappedRegion> shards(trunk.begin(), trunk.end());
   const auto shard_count = static_cast<std::uint32_t>(shards.size());
@@ -1028,7 +1145,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(const ModelWeights& w,
     shards.insert(shards.end(), extra.begin(), extra.end());
   }
   return UploadShards(w, mtp, std::move(shards), shard_count, &source,
-                      error_msg);
+                      error_msg, q8_token_embd);
 }
 
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
@@ -1048,13 +1165,13 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     shards.insert(shards.end(), extra.begin(), extra.end());
   }
   return UploadShards(w, mtp, std::move(shards), shard_count, nullptr,
-                      error_msg);
+                      error_msg, /*q8_token_embd=*/false);
 }
 
 std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     const ModelWeights& w, const MtpWeights* mtp,
     std::vector<core::GgufMappedRegion> shards, std::uint32_t shard_count,
-    qx::WeightSource* source, std::string* error_msg) {
+    qx::WeightSource* source, std::string* error_msg, bool q8_token_embd) {
   // IQ experts have no tiled MMQ route: a layer with any IQ expert must use
   // the WMMA formats and shape, so reject the others before allocating.
   const auto layer_supported = [&](const LayerWeights& l) {
@@ -1102,6 +1219,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     Uploader measure{*stager, nullptr,       conversions, allocations,
                      bytes,   max_half_cols, max_q8_cols, error_msg};
     measure.source = source;
+    measure.q8_token_embd = q8_token_embd;
     (void)measure.Model(w, mtp, shard_count, m->trunk_heads_);
     if (source != nullptr)
       source->UploadDone(true);
@@ -1117,6 +1235,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   up.measured = measured;
   up.source = source;
   up.shards = shards;
+  up.q8_token_embd = q8_token_embd;
   Uploaded uploaded = up.Model(w, mtp, shard_count, m->trunk_heads_);
   // The source hears of the walk's end only once its queued region reads
   // have landed, so it may free what they read into.
@@ -1132,6 +1251,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   }
   assert(up.requested == measured);
   m->token_embd_ = uploaded.token_embd;
+  m->q8_token_embd_ = uploaded.q8_token_embd;
   m->output_ = uploaded.output;
   m->output_q6k_ = uploaded.output_q6k;
   // The head may be re-encoded at upload (CopyAsQ8_0); count device bytes.

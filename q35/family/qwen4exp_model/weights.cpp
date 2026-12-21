@@ -1,9 +1,12 @@
 #include "q35/ns.hpp"
 #include "q35/family/qwen4exp_model/weights.hpp"
 
+#include <algorithm>
 #include <initializer_list>
 #include <string>
 #include <utility>
+
+#include "q35/family/config/hadamard_metadata.hpp"
 
 namespace strycast::models::qwen4exp {
 namespace {
@@ -30,6 +33,12 @@ struct Format {
       return {32, 24};
     case GgmlType::kIQ4_NL:
       return {32, 18};
+    case GgmlType::kQ5_0:
+      return {32, 22};
+    case GgmlType::kIQ2_S:
+      return {256, 82};
+    case GgmlType::kIQ3_XXS:
+      return {256, 98};
     case GgmlType::kIQ3_S:
       return {256, 110};
     case GgmlType::kIQ4_XS:
@@ -177,9 +186,11 @@ struct Binder {
     // re-encoded as Q8_0 at upload, in any layer. IQ experts run on the WMMA
     // and vector routes only (IqExpertFormatsSupported).
     const auto experts = {
-        GgmlType::kQ4_K,  GgmlType::kQ5_K,   GgmlType::kQ6_K,
-        GgmlType::kQ5_1,  GgmlType::kQ8_0,   GgmlType::kBF16,
-        GgmlType::kIQ3_S, GgmlType::kIQ4_XS, GgmlType::kIQ4_NL};
+        GgmlType::kQ4_K,  GgmlType::kQ5_K,    GgmlType::kQ6_K,
+        GgmlType::kQ5_1,  GgmlType::kQ5_0,    GgmlType::kQ8_0,
+        GgmlType::kBF16,    GgmlType::kIQ2_S,
+        GgmlType::kIQ3_S, GgmlType::kIQ3_XXS, GgmlType::kIQ4_XS,
+        GgmlType::kIQ4_NL};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -305,6 +316,9 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   Binder b{reader, error_msg};
   ModelWeights w;
   w.config = *config;
+  w.hadamard_folded = std::ranges::any_of(
+      qwen::kHadamardMetadataKeys,
+      [&](auto key) { return reader.FindMetadata(key) != nullptr; });
   const Config& c = w.config;
   const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
                       GgmlType::kF16, GgmlType::kF32};
@@ -318,9 +332,10 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     }
     w.config.vocab_size = static_cast<std::uint32_t>(info->dimensions[1]);
   }
-  w.token_embd = b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1,
-                       {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ6_K,
-                        GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
+  w.token_embd =
+      b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1,
+            {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kIQ4_XS,
+             GgmlType::kQ6_K, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
   w.output =
       b.Get("output.weight", c.hidden_size, c.vocab_size, 1, dense, false);
   if (w.output.empty()) {

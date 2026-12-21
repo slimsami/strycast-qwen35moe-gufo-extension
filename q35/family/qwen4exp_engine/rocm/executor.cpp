@@ -543,18 +543,19 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
   ngram_snapshots_.resize(depth);
 }
 
-void Session::Reset(bool reuse_mtp) {
+void Session::Reset(bool reuse_scratch) {
   // Reset leaves append-only rows intact. Preserve them at the first write
   // that would overwrite them, allowing cancellation to resume by rewind.
   // Scratch is overwritten by the next verification. Retaining its stable
   // addresses also retains the graphs; freeing it at every cache reassignment
-  // makes later MTP requests allocate and record those shapes again. Its full
+  // makes later MTP or DFlash2 requests allocate and record those shapes
+  // again (two verifier graphs and their rollback rows per request). Its full
   // bound is already included in speculative SessionBytes and AllocatedBytes.
   gdn_pending_ = 0;
   chain_rows_ = 0;
   gdn_conv_pending_ = 0;
   chain_spec_ = false;
-  if (!reuse_mtp || !mtp_enabled_)
+  if (!reuse_scratch)
     TrimRollback(0);
   snapshot_lineage_.reset();
   position_ = 0;
@@ -646,16 +647,31 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
           : std::min(options.narrow_batch, e->options_.max_batch);
   if (e->narrow_batch_ < e->options_.max_batch) {
     // Wide passes run on their own scratch, mapped only while they run
-    // (#952). Without demand mapping, every pass is narrow.
-    e->scratch_arena_ = strycast::mem::ScratchArena::Reserve(
-        std::size_t{e->options_.max_batch} * kArenaRowBytesBound, error_msg);
-    if (!e->scratch_arena_)
+    // (#952), at the narrowest of several widths that fits. Without demand
+    // mapping, every pass is narrow.
+    std::size_t rows = 0;
+    for (std::uint32_t width =
+             (e->narrow_batch_ / kWideSetStep + 1) * kWideSetStep;
+         width < e->options_.max_batch; width += kWideSetStep)
+      e->wide_set_rows_.push_back(width);
+    e->wide_set_rows_.push_back(e->options_.max_batch);
+    for (const auto width : e->wide_set_rows_)
+      rows += width;
+    e->scratch_arena_ =
+        strycast::mem::ScratchArena::Reserve(rows * kArenaRowBytesBound, error_msg);
+    if (!e->scratch_arena_) {
       e->options_.max_batch = e->narrow_batch_;
+      e->wide_set_rows_.clear();
+    }
   }
   e->options_.max_logit_rows = std::clamp<std::uint32_t>(
       options.max_logit_rows, 1, e->options_.max_batch);
   e->options_.max_speculative = std::clamp<std::uint32_t>(
       options.max_speculative, 1, e->options_.max_logit_rows);
+  e->options_.max_verify = std::clamp<std::uint32_t>(
+      options.max_verify == 0 ? e->options_.max_speculative
+                              : options.max_verify,
+      e->options_.max_speculative, e->options_.max_logit_rows);
   if (q35_mmq_init(0) != 0) {
     AssignError(error_msg, "quantized GEMM tier initialization failed");
     return nullptr;
@@ -783,7 +799,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->select_score_floats_ =
       std::max(kVecBatch * score_stride,
                std::min(std::size_t{5 * 1024 * 1024}, 512 * score_stride));
-  s.scores = f32(e->select_score_floats_);
+  s.scores = f32(e->select_score_floats_ + kSelectScoreExtraFloats);
   s.attn_partials = f32(static_cast<std::size_t>(kVecBatch) * c.num_heads *
                         kAttnSplits * (c.head_dim + 2));
   s.attn_lists = Alloc<std::uint32_t>(
@@ -823,8 +839,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
         return Alloc<std::uint8_t>(a, bytes, error_msg);
       }))
     return nullptr;
-  s.logits =
-      f32(static_cast<std::size_t>(e->options_.max_logit_rows) * c.vocab_size);
+  // A prefill pass's head also takes its checkpoints' last rows.
+  s.logits = f32(static_cast<std::size_t>(e->HeadRowCapacity()) * c.vocab_size);
   {
     void* control = nullptr;
     void* tokens = nullptr;
@@ -929,13 +945,17 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->narrow_s_ = s;
   e->scratch_rows_ = e->narrow_batch_;
   if (e->scratch_arena_) {
-    // Wide passes run on a second set of the row buffers, whose pages are
-    // mapped only while such passes run; every other buffer is shared.
-    e->wide_s_ = s;
-    if (!e->CarveRowScratch(e->wide_s_, T, [&](std::size_t bytes) {
-          return e->scratch_arena_->Take(bytes, 0, error_msg);
-        }))
-      return nullptr;
+    // Wide passes run on further sets of the row buffers, one per width,
+    // whose pages are mapped only while such passes run; every other
+    // buffer is shared.
+    for (const auto width : e->wide_set_rows_) {
+      (void)e->scratch_arena_->StartSet();
+      Scratch& wide = e->wide_sets_.emplace_back(s);
+      if (!e->CarveRowScratch(wide, width, [&](std::size_t bytes) {
+            return e->scratch_arena_->Take(bytes, 0, error_msg);
+          }))
+        return nullptr;
+    }
   }
   // Stages attach once the executor's scratch exists, before the first
   // pass (CalibrateDecodeOverlap runs MoE layers).
@@ -999,6 +1019,19 @@ ext::qwen::qwen4exp::Layer Executor::LayerHandle(
     return fn::LayerAccess::Make(
         &l, static_cast<std::uint32_t>(&l - prompt_layers_.data()));
   return fn::LayerAccess::Make(&l, fn::Layer::kMtp);
+}
+
+std::optional<std::uint32_t> Executor::LoraAt(const DeviceLayer& l,
+                                              LoraSlot slot) const noexcept {
+  if (pass_lora_ == nullptr)
+    return std::nullopt;
+  const auto layer = LayerHandle(l).index();
+  if (layer == ext::qwen::qwen4exp::Layer::kMtp)
+    return std::nullopt;
+  const auto site = LoraSite(layer, slot);
+  if (pass_lora_->sites[site].empty())
+    return std::nullopt;
+  return site;
 }
 
 ext::qwen::qwen4exp::StageContext Executor::StageCtx(
@@ -1167,17 +1200,28 @@ bool Executor::CarveRowScratch(
   return ok;
 }
 
-bool Executor::AcquireWidePasses() const {
+bool Executor::AcquireWidePasses(std::size_t rows) const {
   if (!scratch_arena_)
     return false;
-  if (scratch_arena_->transient_mapped())
-    return true;
+  const auto fits =
+      std::lower_bound(wide_set_rows_.begin(), wide_set_rows_.end(),
+                       std::min<std::size_t>(rows, options_.max_batch));
+  const auto set = static_cast<std::size_t>(fits - wide_set_rows_.begin());
+  if (scratch_arena_->transient_mapped()) {
+    // A narrower set gives way between passes; during one, it stays.
+    if (scratch_arena_->mapped_set() >= set || wide_pass_running_)
+      return true;
+    scratch_arena_->ReleaseTransient();
+  }
   // The wide set plus room for what the pass maps itself (its K/V and
   // checkpoint pages) must fit the device heap after the state promised to
   // sessions, and leave the host its free floor. Mapping may reclaim clean
   // page cache: 55-91 ms for the 4.6 GiB set with no compaction stalls,
   // while only prefills run. The RAM cache's pages are pinned and stay.
-  const std::size_t bytes = scratch_arena_->transient_bytes() + kWidePassSpare;
+  const std::size_t bytes =
+      scratch_arena_->transient_bytes(set) + kWidePassSpare;
+  // Count the last wide set's pages as free only once they are.
+  scratch_arena_->FinishRelease();
   std::size_t free_bytes = 0;
   std::size_t total_bytes = 0;
   if (strycast::mem::MemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
@@ -1187,7 +1231,7 @@ bool Executor::AcquireWidePasses() const {
   if (free_bytes < bytes ||
       strycast::mem::HostAvailableBytes() < strycast::mem::HostFreeFloorBytes() + bytes)
     return false;
-  return scratch_arena_->MapTransient(nullptr);
+  return scratch_arena_->MapTransient(nullptr, set);
 }
 
 void Executor::ReleaseWidePasses() const {
@@ -1322,12 +1366,23 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       l.state = state.data<float>(ids.state);
     } else {
       auto& at = s->attention_[il];
-      at.k_cache = state.data<__half>(ids.k);
-      at.v_cache = state.data<__half>(ids.v);
+      if (ids.k_scale) {
+        at.k_q8 = state.data<std::int8_t>(ids.k);
+        at.v_q8 = state.data<std::int8_t>(ids.v);
+        at.k_scale = state.data<__half>(*ids.k_scale);
+        at.v_scale = state.data<__half>(*ids.v_scale);
+      } else {
+        at.k_cache = state.data<__half>(ids.k);
+        at.v_cache = state.data<__half>(ids.v);
+      }
       at.index_k = state.data<float>(ids.index_k);
       at.block_k = state.data<__half>(ids.block_k);
       s->kv_regions_.push_back(state.region(ids.k));
       s->kv_regions_.push_back(state.region(ids.v));
+      if (ids.k_scale) {
+        s->kv_regions_.push_back(state.region(*ids.k_scale));
+        s->kv_regions_.push_back(state.region(*ids.v_scale));
+      }
       s->pooled_regions_.push_back(state.region(ids.block_k));
     }
   }
@@ -1337,13 +1392,24 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   if (layout.mtp) {
     const auto& ids = *layout.mtp;
     s->mtp_.target_hidden = state.data<float>(layout.mtp_target_hidden);
-    s->mtp_.k_cache = state.data<__half>(ids.k);
-    s->mtp_.v_cache = state.data<__half>(ids.v);
+    if (ids.k_scale) {
+      s->mtp_.k_q8 = state.data<std::int8_t>(ids.k);
+      s->mtp_.v_q8 = state.data<std::int8_t>(ids.v);
+      s->mtp_.k_scale = state.data<__half>(*ids.k_scale);
+      s->mtp_.v_scale = state.data<__half>(*ids.v_scale);
+    } else {
+      s->mtp_.k_cache = state.data<__half>(ids.k);
+      s->mtp_.v_cache = state.data<__half>(ids.v);
+    }
     s->mtp_.index_k = state.data<float>(ids.index_k);
     s->mtp_.block_k = state.data<__half>(ids.block_k);
     s->mtp_.h = state.data<float>(layout.mtp_h);
     s->mtp_kv_regions_.push_back(state.region(ids.k));
     s->mtp_kv_regions_.push_back(state.region(ids.v));
+    if (ids.k_scale) {
+      s->mtp_kv_regions_.push_back(state.region(*ids.k_scale));
+      s->mtp_kv_regions_.push_back(state.region(*ids.v_scale));
+    }
     s->mtp_pooled_regions_.push_back(state.region(ids.block_k));
     if (layout.mtp_draft_rows) {
       s->mtp_.draft_rows = state.data<std::uint8_t>(*layout.mtp_draft_rows);
@@ -1371,8 +1437,8 @@ bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
   if (ids.empty())
     return true;
   if (session.owner_ != this || session.mtp_.draft_rows == nullptr ||
-      first > speculative::kDraftVocabExtraRows ||
-      ids.size() > speculative::kDraftVocabExtraRows - first) {
+      first > model_->draft_table_rows() ||
+      ids.size() > model_->draft_table_rows() - first) {
     AssignError(error_msg, "invalid draft table append");
     return false;
   }
@@ -1401,24 +1467,121 @@ bool Executor::AppendDraftRows(Session& session, std::uint32_t first,
 bool Executor::ClearDraftRows(Session& session, std::uint32_t first,
                               std::string* error_msg) const {
   if (session.owner_ != this || session.mtp_.draft_ids == nullptr ||
-      first > speculative::kDraftVocabExtraRows) {
+      first > model_->draft_table_rows()) {
     AssignError(error_msg, "invalid draft table clear");
     return false;
   }
   // Stale rows stay; an ID of -1 masks the slot.
-  return first == speculative::kDraftVocabExtraRows ||
-         Check(hipMemsetAsync(session.mtp_.draft_ids + first, 0xFF,
-                              (speculative::kDraftVocabExtraRows - first) *
+  session.mtp_.draft_table_rows = model_->draft_table_rows();
+  session.mtp_.draft_extension = 0;
+  return Check(hipMemsetAsync(session.mtp_.draft_ids + first, 0xFF,
+                              (model_->draft_table_capacity() - first) *
                                   sizeof(std::int32_t),
                               stream_),
                "draft table clear", error_msg);
 }
 
+namespace {
+
+/// Calls `run(first, count)` for each maximal run of consecutive extension
+/// groups set in `groups`, in DeviceModel::draft_extension() entries, and
+/// stops at the first that fails.
+template<typename Run>
+bool ForEachExtensionRun(const std::vector<std::uint32_t>& offsets,
+                         std::uint32_t groups, Run run) {
+  const std::size_t count = offsets.size() - 1;
+  for (std::size_t g = 0; g < count;) {
+    if ((groups >> g & 1U) == 0) {
+      ++g;
+      continue;
+    }
+    std::size_t end = g + 1;
+    while (end < count && (groups >> end & 1U) != 0)
+      ++end;
+    if (offsets[end] > offsets[g] &&
+        !run(offsets[g], offsets[end] - offsets[g]))
+      return false;
+    g = end;
+  }
+  return true;
+}
+
+}  // namespace
+
+std::uint32_t Executor::DraftTableExtension(
+    const Session& session) const noexcept {
+  return session.mtp_.draft_extension;
+}
+
+bool Executor::ExtendDraftTable(Session& session, std::uint32_t groups,
+                                std::span<const std::uint32_t> covered,
+                                std::string* error_msg) const {
+  const auto& extension = model_->draft_extension();
+  if (session.owner_ != this || session.mtp_.draft_rows == nullptr) {
+    AssignError(error_msg, "invalid draft table extension");
+    return false;
+  }
+  if (groups == session.mtp_.draft_extension)
+    return true;
+  for (const auto slot : covered) {
+    if (slot >= model_->draft_table_rows()) {
+      AssignError(error_msg, "invalid draft table slot");
+      return false;
+    }
+    // An ID of -1 masks the slot (MaskDraftLogits).
+    if (!Check(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(
+                                     session.mtp_.draft_ids + slot),
+                                 -1, 1, stream_),
+               "draft table slot", error_msg))
+      return false;
+  }
+  // The rows stay shared (DraftTableLogits); the IDs remap the argmax.
+  std::uint32_t rows = model_->draft_table_rows();
+  if (!ForEachExtensionRun(
+          extension.offsets, groups,
+          [&](std::uint32_t first, std::uint32_t count) {
+            if (!Check(hipMemcpyAsync(session.mtp_.draft_ids + rows,
+                                      extension.ids + first,
+                                      count * sizeof(std::int32_t),
+                                      hipMemcpyDeviceToDevice, stream_),
+                       "draft table extension ids", error_msg))
+              return false;
+            rows += count;
+            return true;
+          }))
+    return false;
+  session.mtp_.draft_table_rows = rows;
+  session.mtp_.draft_extension = groups;
+  return true;
+}
+
 DeviceTensor Executor::DraftTable(const Session& session) const noexcept {
   DeviceTensor table = model_->draft_source();
   table.data = session.mtp_.draft_rows;
-  table.rows = speculative::kDraftVocabExtraRows;
+  table.rows = model_->draft_table_rows();
   return table;
+}
+
+bool Executor::DraftTableLogits(const Session& session, const float* x,
+                                float* logits, std::string* error_msg) const {
+  if (!Dense(DraftTable(session), x, logits, 1, error_msg))
+    return false;
+  MaskDraftLogits(logits, session.mtp_.draft_ids, model_->draft_table_rows(),
+                  stream_);
+  const auto& extension = model_->draft_extension();
+  float* out = logits + model_->draft_table_rows();
+  return ForEachExtensionRun(
+      extension.offsets, session.mtp_.draft_extension,
+      [&](std::uint32_t first, std::uint32_t count) {
+        DeviceTensor rows = model_->draft_source();
+        rows.data = extension.rows + std::size_t{first} * extension.row_bytes;
+        rows.type = extension.type;
+        rows.rows = count;
+        if (!Dense(rows, x, out, 1, error_msg))
+          return false;
+        out += count;
+        return true;
+      });
 }
 
 bool Executor::DraftLogits(const Session& session, const float* x,
@@ -1445,18 +1608,14 @@ bool Executor::DraftLogits(const Session& session, const float* x,
   } else if (!Dense(prefix, x, logits, 1, error_msg)) {
     return false;
   }
-  if (!Dense(DraftTable(session), x, logits + prefix.rows, 1, error_msg))
-    return false;
-  MaskDraftLogits(logits + prefix.rows, session.mtp_.draft_ids,
-                  speculative::kDraftVocabExtraRows, stream_);
-  return true;
+  return DraftTableLogits(session, x, logits + prefix.rows, error_msg);
 }
 
 bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
                               std::string* error_msg) const {
   if (depth <= session.rollback_depth_)
     return true;
-  if (depth >= options_.max_speculative ||
+  if (depth >= options_.max_verify ||
       depth > std::size(session.ple_snapshots_.rows) ||
       session.spec_tokens_ != 0) {
     AssignError(error_msg, "invalid rollback allocation depth");
@@ -1678,7 +1837,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   const MixerHeads& heads = model_->trunk_heads();
   SessionStateLayout layout(kKvTileRows);
   auto& state = layout.state;
-  const std::size_t kv_row = heads.AttentionKvDim() * sizeof(__half);
+  const bool q8 = options_.kv_cache_type == KvCacheType::kQ8_0;
   const std::size_t index_bytes =
       std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
       c.indexer_head_dim * sizeof(float);
@@ -1689,10 +1848,21 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   const strycast::mem::RegionShape pooled{
       .row_bytes = c.indexer_head_dim * sizeof(__half),
       .rows = std::size_t{max_context} / c.compress_ratio + 1};
-  const auto attention = [&](std::size_t row_bytes) {
+  // f16 rows, or q8_0 codes (one byte per value) plus a plane of f16 scales
+  // (one per 32 values). Both q8_0 row sizes are powers of two for 256-wide
+  // heads, so rows never straddle a page.
+  const auto attention = [&](std::size_t kv_dim) {
     SessionStateLayout::Layer ids;
+    const std::size_t row_bytes = q8 ? kv_dim : kv_dim * sizeof(__half);
     ids.k = state.Context({.row_bytes = row_bytes, .rows = max_context});
     ids.v = state.Context({.row_bytes = row_bytes, .rows = max_context});
+    if (q8) {
+      const std::size_t scale_bytes = kv_dim / 32 * sizeof(__half);
+      ids.k_scale =
+          state.Context({.row_bytes = scale_bytes, .rows = max_context});
+      ids.v_scale =
+          state.Context({.row_bytes = scale_bytes, .rows = max_context});
+    }
     ids.index_k = state.Fixed(index_bytes);
     ids.block_k = state.Whole(pooled);
     return ids;
@@ -1706,7 +1876,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
       ids.state = state.Fixed(std::size_t{heads.ssm_v} * heads.ssm_dim *
                               heads.ssm_dim * sizeof(float));
     } else {
-      ids = attention(kv_row);
+      ids = attention(heads.AttentionKvDim());
     }
   }
   if (c.ple_layer >= 0)
@@ -1719,17 +1889,14 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
     layout.mtp_target_hidden = state.Fixed(
         std::size_t{std::max(options_.max_speculative, max_copy_rows())} *
         c.HcDim() * sizeof(float));
-    layout.mtp =
-        attention(model_->draft_heads().AttentionKvDim() * sizeof(__half));
+    layout.mtp = attention(model_->draft_heads().AttentionKvDim());
     layout.mtp_h = state.Fixed(std::size_t{c.HcDim()} * sizeof(float));
     if (!model_->draft_output().empty()) {
-      layout.mtp_draft_rows =
-          state.Fixed(std::size_t{speculative::kDraftVocabExtraRows} *
-                          model_->output_row_bytes() +
-                      4096);
-      layout.mtp_draft_ids =
-          state.Fixed(std::size_t{speculative::kDraftVocabExtraRows} *
-                      sizeof(std::int32_t));
+      layout.mtp_draft_rows = state.Fixed(
+          std::size_t{model_->draft_table_rows()} * model_->output_row_bytes() +
+          4096);
+      layout.mtp_draft_ids = state.Fixed(
+          std::size_t{model_->draft_table_capacity()} * sizeof(std::int32_t));
     }
   }
   return layout;
@@ -1777,7 +1944,7 @@ std::size_t Executor::DeferredScratchBytes() const {
   const auto& heads = model_->trunk_heads();
   std::size_t bytes = batch_logits_ == nullptr
                           ? std::size_t{8} *
-                                std::min(8U, options_.max_logit_rows) *
+                                std::min(8U, options_.max_speculative) *
                                 c.vocab_size * sizeof(float)
                           : 0;
   const auto linear = c.num_layers - c.num_layers / c.full_attention_interval;
@@ -1847,15 +2014,18 @@ bool Executor::Quantize(const float* x, std::uint32_t n_tokens, std::uint32_t k,
 }
 
 float Executor::YarnLevelFor(std::size_t end_position) const noexcept {
-  if (!dynamic_yarn_ || yarn_max_.original_context == 0) {
-    return 1.0F;
-  }
-  if (end_position <= yarn_max_.original_context) {
-    return 1.0F;
-  }
-  const std::size_t native = yarn_max_.original_context;
-  const float level = static_cast<float>((end_position + native - 1) / native);
-  return std::min(level, yarn_max_.factor);
+  return dynamic_yarn_
+             ? DynamicYarnLevel(end_position, yarn_max_.original_context,
+                                yarn_max_.factor)
+             : 1.0F;
+}
+
+std::size_t Executor::YarnLevelRows(std::size_t end,
+                                    std::size_t cap) const noexcept {
+  return dynamic_yarn_
+             ? DynamicYarnLevelRows(end, cap, yarn_max_.original_context,
+                                    yarn_max_.factor)
+             : cap;
 }
 
 bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
@@ -1880,11 +2050,17 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
   }
   // A prefill checkpoint over these rows is consumed before the next
   // forward, which this precedes.
+  bool requantized = true;
   for (auto& a : s.attention_) {
     if (a.k_cache != nullptr && s.position_ != 0)
       RerotateKeys(a.k_cache, a.k_cache, 0, s.position_,
                    model_->trunk_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
                    c.rope_theta, a.rope, from, to, stream_);
+    if (a.k_q8 != nullptr && s.position_ != 0)
+      requantized &= RerotateKeysQ8(a.k_q8, a.k_scale, a.k_q8, a.k_scale, 0,
+                                    s.position_, model_->trunk_heads().attn_kv,
+                                    c.head_dim, c.rotary_dim, 1, c.rope_theta,
+                                    a.rope, from, to, stream_);
     if (a.block_k != nullptr && s.blocks_ != 0 && c.compress_ratio != 0)
       RerotateKeys(a.block_k, a.block_k, 0, s.blocks_, 1, c.indexer_head_dim,
                    c.rotary_dim, c.compress_ratio, c.rope_theta, a.rope, from,
@@ -1895,11 +2071,16 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
     RerotateKeys(s.mtp_.k_cache, s.mtp_.k_cache, 0, s.mtp_.position,
                  model_->draft_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
                  c.rope_theta, mtp_rope, from, to, stream_);
+  if (s.mtp_.k_q8 != nullptr && s.mtp_.position != 0)
+    requantized &= RerotateKeysQ8(
+        s.mtp_.k_q8, s.mtp_.k_scale, s.mtp_.k_q8, s.mtp_.k_scale, 0,
+        s.mtp_.position, model_->draft_heads().attn_kv, c.head_dim,
+        c.rotary_dim, 1, c.rope_theta, mtp_rope, from, to, stream_);
   if (s.mtp_.block_k != nullptr && s.mtp_.blocks != 0 && c.compress_ratio != 0)
     RerotateKeys(s.mtp_.block_k, s.mtp_.block_k, 0, s.mtp_.blocks, 1,
                  c.indexer_head_dim, c.rotary_dim, c.compress_ratio,
                  c.rope_theta, mtp_rope, from, to, stream_);
-  if (hipStreamSynchronize(stream_) != hipSuccess ||
+  if (!requantized || hipStreamSynchronize(stream_) != hipSuccess ||
       hipGetLastError() != hipSuccess) {
     AssignError(error_msg, "dynamic YaRN re-rotation failed");
     return false;
@@ -1927,6 +2108,23 @@ void Executor::CopyNativeKeys(const Session& s, const __half* rows,
   RerotateKeys(rows + std::size_t{first} * heads * dim, destination, first,
                count, heads, dim, c.rotary_dim, pooled ? c.compress_ratio : 1,
                c.rope_theta, rope, s.yarn_rope_, YarnRope{}, stream);
+}
+
+bool Executor::CopyNativeKeysQ8(const Session& s, const std::int8_t* codes,
+                                const __half* scales, std::uint32_t first,
+                                std::uint32_t count,
+                                const qwen::vision::DeviceRope* rope,
+                                std::int8_t* destination,
+                                __half* destination_scales, hipStream_t stream,
+                                bool draft) const {
+  const Config& c = config();
+  const auto heads =
+      draft ? model_->draft_heads().attn_kv : model_->trunk_heads().attn_kv;
+  const std::size_t skip = std::size_t{first} * heads * c.head_dim;
+  return RerotateKeysQ8(codes + skip, scales + skip / 32, destination,
+                        destination_scales, first, count, heads, c.head_dim,
+                        c.rotary_dim, 1, c.rope_theta, rope, s.yarn_rope_,
+                        YarnRope{}, stream);
 }
 
 void Executor::AdoptYarnFactor(Session& s, float factor) {

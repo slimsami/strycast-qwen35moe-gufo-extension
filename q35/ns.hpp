@@ -10,7 +10,7 @@ namespace gufo::cache {}
 namespace gufo::core { class GgufReader; }
 namespace gufo::crypto {}
 namespace gufo::ext {}
-namespace gufo::hip {}
+namespace gufo::hip { struct DeviceLoraPlan; }
 namespace gufo::hip::detail {}
 namespace gufo::json {}
 namespace gufo::platform {}

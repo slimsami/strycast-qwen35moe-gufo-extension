@@ -1,0 +1,23 @@
+#pragma once
+
+#include "q35/ns.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <gufo/ext/experimental/device_lora.hpp>
+#include <gufo/ext/experimental/low_rank.hpp>
+
+namespace strycast::hip {
+class QwenGpuModel;
+
+// Each layer has one mixer (attention or recurrence) followed by FFN down.
+constexpr std::uint32_t MixerSite(std::uint32_t layer) {
+  return 2 * layer;
+}
+constexpr std::uint32_t DownSite(std::uint32_t layer) {
+  return 2 * layer + 1;
+}
+
+ext::TextLoraRegistration RegisterQwenLora(const QwenGpuModel& model,
+                                           const std::string& path);
+}  // namespace strycast::hip

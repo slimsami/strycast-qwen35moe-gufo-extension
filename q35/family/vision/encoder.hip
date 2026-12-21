@@ -538,7 +538,8 @@ struct Encoder::Impl {
       CheckBlas(hipblasCreate(&blas));
     CheckBlas(hipblasSetStream(blas, stream));
     lt = std::make_unique<strycast::hip::HipblasLtGemm>(
-        strycast::hip::HipblasLtGemmOptions{.ignore_environment = true});
+        strycast::hip::HipblasLtGemmOptions{.ignore_environment = true,
+                                        .instance = "vision"});
     PinnedUpload upload(stream);
     for (const auto& tensor : reader->GetTensors()) {
       if (tensor.name == "v.patch_embd.weight" ||

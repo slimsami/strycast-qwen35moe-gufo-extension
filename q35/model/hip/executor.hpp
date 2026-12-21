@@ -38,6 +38,7 @@
 #include "q35/family/kernels/ops/attention.hpp"
 #include "q35/family/kernels/ops/gemm.hpp"
 #include "q35/family/kernels/ops/ssm.hpp"
+#include "q35/model/hip/lora.hpp"
 #include "q35/model/hip/prompt_hidden_buffer.hpp"
 
 namespace strycast::hip {
@@ -54,6 +55,7 @@ struct QwenGpuBatchItem {
   QwenGpuExecutor* executor{nullptr};
   tokenization::TokenId token_id{0};
   std::uint32_t position{0};
+  std::exception_ptr* failure{};
 };
 
 struct QwenGpuVerificationItem {
@@ -61,6 +63,7 @@ struct QwenGpuVerificationItem {
   std::span<const tokenization::TokenId> tokens;
   std::uint32_t position{0};
   bool capture_logits{false};
+  std::exception_ptr* failure{};
 };
 
 struct QwenSampledVerificationResult {
@@ -124,10 +127,14 @@ public:
   [[nodiscard]] const core::ModelConfig& GetConfig() const noexcept {
     return weights_.config;
   }
+  [[nodiscard]] const core::GgufReader& Reader() const { return *reader_; }
   [[nodiscard]] std::size_t GetWeightRegionCount() const noexcept {
     return weight_regions_.size();
   }
   [[nodiscard]] std::size_t GetResidentBytes() const noexcept;
+  [[nodiscard]] const DeviceLoraModel& LoraModel() const noexcept {
+    return lora_model_;
+  }
 
 private:
   // Keep the mapped GGUF storage alive until every registered region is
@@ -137,6 +144,7 @@ private:
   std::shared_ptr<const tokenization::QwenTokenizer> tokenizer_;
   std::vector<QwenGpuWeightRegion> weight_regions_;
   std::shared_ptr<models::qwen::vision::Encoder> vision_;
+  DeviceLoraModel lora_model_;
 };
 
 class QwenGpuSnapshot final {
@@ -648,6 +656,11 @@ public:
       tokenization::TokenId token_id, std::uint32_t pos,
       bool compute_logits = true);
 
+  [[nodiscard]] bool SameSelection(const QwenGpuExecutor& peer) const {
+    return DeviceLoraPlan::Compatible(lora_.get(), peer.lora_.get());
+  }
+  [[nodiscard]] bool adapted() const { return lora_ != nullptr; }
+  bool InstallLora(std::shared_ptr<const ext::TextLoraSelection> selection);
   /// Advances two to eight independent retained sessions in one
   /// layer-synchronous decode step. Stateless projections share weight reads;
   /// every row still addresses its own KV cache and recurrent state.
@@ -797,6 +810,7 @@ public:
   void FinishVerification();
 
 private:
+  friend class QwenGpuExecutorTestAccess;
   friend class models::qwen::ContinuationAdapter;
   models::qwen::ContinuationHooks* continuation_hooks_{nullptr};
   void CheckPrefillCancellation() const;
@@ -811,6 +825,21 @@ private:
     if (continuation_hooks_)
       continuation_hooks_->BeforeExecution();
   }
+  template<bool Adapted>
+  static tokenization::TokenId ForwardTokenImpl(QwenGpuExecutor&,
+                                                tokenization::TokenId,
+                                                std::uint32_t, bool);
+  decltype(&ForwardTokenImpl<false>) forward_token_ = &ForwardTokenImpl<false>;
+  std::unique_ptr<DeviceLoraPlan> lora_, retired_lora_;
+  template<bool Adapted>
+  tokenization::TokenId ForwardPromptChunkImpl(
+      std::span<const tokenization::TokenId>, std::uint32_t, bool);
+  template<bool Adapted>
+  static std::vector<tokenization::TokenId> ForwardTokenBatchImpl(
+      std::span<const QwenGpuBatchItem>);
+  template<bool Adapted>
+  static std::vector<std::vector<tokenization::TokenId>>
+      ForwardVerificationBatchImpl(std::span<const QwenGpuVerificationItem>);
   std::exception_ptr reset_failure_;
   void ReplaySsmState(std::uint32_t position, std::uint32_t count = 1);
   void EnsureVerificationLogits(std::size_t batch_size);
@@ -831,6 +860,7 @@ private:
       std::uint32_t start_pos, bool capture_logits);
 
   std::shared_ptr<const QwenGpuModel> model_;
+  const QwenGpuModel* stock_batch_model_{model_.get()};
   const models::QwenModelWeights& weights_;
   const tokenization::QwenTokenizer* tokenizer_;
   const QwenExecutionPolicy policy_;

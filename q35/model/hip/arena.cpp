@@ -633,13 +633,12 @@ std::size_t QwenGpuArena::SnapshotPayloadBytes(
       2 * QwenKvRowBytes(policy_.kv_cache_storage,
                          static_cast<std::size_t>(config_.num_key_value_heads) *
                              config_.head_dim));
-  // A snapshot copies bytes, not pages: request_state_bytes counts the K/V in
-  // whole pages where state is demand-mapped (#1668), so size it exactly here.
-  const std::size_t state =
-      CheckedSum(DeclareState(config_, max_context_, policy_)
-                     .ContextBytes(strycast::mem::StateBytes::kSize),
-                 RecurrentStateBytes(config_, policy_));
-  return state - unused;
+  // Snapshots copy exact rows; the state claim rounds KV up to whole pages
+  // where state is demand-mapped (KvBytes), which a snapshot never holds.
+  const auto exact_kv = DeclareState(config_, max_context_, policy_)
+                            .ContextBytes(strycast::mem::StateBytes::kSize);
+  const auto kv_padding = KvBytes(config_, max_context_, policy_) - exact_kv;
+  return GetMemoryUsage().request_state_bytes - kv_padding - unused;
 }
 
 void CopyKvRows(void* destination, std::size_t dst_pitch, const void* source,
@@ -961,7 +960,8 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
     HIPBLAS_CHECK(hipblasCreate(&hipblas_handle));
     HIPBLAS_CHECK(hipblasSetStream(hipblas_handle, stream));
-    hipblaslt_gemm = std::make_unique<HipblasLtGemm>();
+    hipblaslt_gemm = std::make_unique<HipblasLtGemm>(
+        HipblasLtGemmOptions{.instance = "arena"});
 
     const std::size_t hidden_size = config_.hidden_size;
     const std::size_t intermediate_size = config_.intermediate_size;

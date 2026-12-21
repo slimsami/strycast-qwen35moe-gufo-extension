@@ -2,6 +2,9 @@
 #ifndef GUFO_MODELS_QWEN_VISION_ROPE_HPP_
 #define GUFO_MODELS_QWEN_VISION_ROPE_HPP_
 #include <cstdint>
+#if defined(__HIPCC__)
+#include <hip/hip_runtime.h>
+#endif
 namespace strycast::models::qwen::vision {
 struct DeviceRope {
   const std::int32_t* positions{
