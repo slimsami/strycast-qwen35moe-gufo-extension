@@ -265,6 +265,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
                   model_->HasDflash2()
               ? model_->dflash_->WindowBytes()
               : 0,
+          model_ ? model_->device_->tp_world_size() : 1,
           model_ ? model_->kv_cache_type() : KvCacheType::kF16),
       identity_(std::move(identity)) {
   if ((mode != core::SessionMode::kAutoregressive &&
@@ -422,12 +423,13 @@ ContinuationAdapter::PrefillCheckpointPositions(const cache::Slot& slot,
       mode_ == core::SessionMode::kSpeculative && model_->HasMtp()
           ? boundary - 1
           : 0;
+  // Every pass pools the blocks it completes (Executor::Forward).
   return layout_.Positions(
       boundary, draft,
-      boundary > config.indexer_top_k ? boundary / config.compress_ratio
-                                      : native.blocks_,
-      draft > config.indexer_top_k ? draft / config.compress_ratio
-                                   : native.mtp_.blocks);
+      config.compress_ratio > 0 ? boundary / config.compress_ratio
+                                : native.blocks_,
+      config.compress_ratio > 0 ? draft / config.compress_ratio
+                                : native.mtp_.blocks);
 }
 const ContinuationComponent& ContinuationAdapter::Component(
     cache::ComponentId id) const {

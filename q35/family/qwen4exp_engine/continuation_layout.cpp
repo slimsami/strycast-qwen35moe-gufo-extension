@@ -22,19 +22,28 @@ bool IsPool(ContinuationPart part) {
 }
 }  // namespace
 
-ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
-                                       std::uint32_t context,
-                                       std::uint32_t kept_rows,
-                                       std::size_t draft_window_bytes,
-                                       KvCacheType kv)
+ContinuationLayout::ContinuationLayout(
+    const Config& c, bool mtp, std::uint32_t context, std::uint32_t kept_rows,
+    std::size_t draft_window_bytes, std::uint32_t trunk_shards, KvCacheType kv)
     : context_(context), ratio_(c.compress_ratio), mtp_(mtp) {
   if (!context || context > c.MaxContextLength() || !ratio_ ||
       !c.full_attention_interval || !c.num_layers || !c.AttentionKvDim() ||
       !c.indexer_head_dim || !c.indexer_top_k || !c.ssm_conv_kernel ||
       !c.ssm_head_dim || !c.ssm_num_v_heads || !c.HcDim() || !c.vocab_size ||
-      (mtp && !kept_rows))
+      (mtp && !kept_rows) || !trunk_shards ||
+      c.ssm_num_k_heads % trunk_shards || c.ssm_num_v_heads % trunk_shards ||
+      c.num_kv_heads % trunk_shards)
     throw std::invalid_argument("invalid qwen4exp continuation geometry");
-  raw_capacity_ = std::min(context, std::max(c.indexer_top_k, ratio_ - 1));
+  // This rank's trunk heads, as the device model keeps them.
+  const std::size_t key_dim =
+      std::size_t{c.ssm_num_k_heads / trunk_shards} * c.ssm_head_dim;
+  const std::size_t value_heads = c.ssm_num_v_heads / trunk_shards;
+  const std::size_t conv_channels = 2 * key_dim + value_heads * c.ssm_head_dim;
+  const std::size_t kv_dim =
+      std::size_t{c.num_kv_heads / trunk_shards} * c.head_dim;
+  // Every pass pools the indexer blocks it completes, so a frontier keeps at
+  // most one incomplete block of raw keys.
+  raw_capacity_ = std::min(context, std::max(ratio_ - 1, 1U));
   const auto add = [&](ContinuationPart part, std::size_t row,
                        std::size_t state, std::uint32_t layer = 0) {
     const auto id = static_cast<std::uint32_t>(components_.size() + 1);
@@ -50,9 +59,12 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
   };
   // f16 rows, or q8_0 int8 codes with a scale row (f16 per 32 values).
   const bool q8 = kv == KvCacheType::kQ8_0;
-  const std::size_t kv_row =
+  // This rank's trunk rows, and the whole MTP block's.
+  const std::size_t kv_row = kv_dim * (q8 ? 1 : sizeof(std::uint16_t));
+  const std::size_t scale_row = kv_dim / 32 * sizeof(std::uint16_t);
+  const std::size_t draft_kv_row =
       std::size_t{c.AttentionKvDim()} * (q8 ? 1 : sizeof(std::uint16_t));
-  const std::size_t scale_row =
+  const std::size_t draft_scale_row =
       std::size_t{c.AttentionKvDim()} / 32 * sizeof(std::uint16_t);
   add(ContinuationPart::kTokens, sizeof(std::int32_t), 0);
   add(ContinuationPart::kLogits, 0, std::size_t{c.vocab_size} * sizeof(float));
@@ -60,13 +72,10 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
   for (std::uint32_t layer = 0; layer < c.num_layers; ++layer) {
     if (c.IsLinearLayer(layer)) {
       add(ContinuationPart::kConvolution, 0,
-          std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels() *
-              sizeof(float),
+          std::size_t{c.ssm_conv_kernel - 1} * conv_channels * sizeof(float),
           layer);
       add(ContinuationPart::kRecurrent, 0,
-          std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim *
-              sizeof(float),
-          layer);
+          value_heads * c.ssm_head_dim * c.ssm_head_dim * sizeof(float), layer);
     } else {
       add(ContinuationPart::kKey, kv_row, 0, layer);
       add(ContinuationPart::kValue, kv_row, 0, layer);
@@ -85,11 +94,11 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
     add(ContinuationPart::kPleHistory, 0,
         std::size_t{c.PleConvHistory()} * c.HcDim() * sizeof(float));
   if (mtp) {
-    add(ContinuationPart::kDraftKey, kv_row, 0);
-    add(ContinuationPart::kDraftValue, kv_row, 0);
+    add(ContinuationPart::kDraftKey, draft_kv_row, 0);
+    add(ContinuationPart::kDraftValue, draft_kv_row, 0);
     if (q8) {
-      add(ContinuationPart::kDraftKeyScale, scale_row, 0);
-      add(ContinuationPart::kDraftValueScale, scale_row, 0);
+      add(ContinuationPart::kDraftKeyScale, draft_scale_row, 0);
+      add(ContinuationPart::kDraftValueScale, draft_scale_row, 0);
     }
     add(ContinuationPart::kDraftPooledKeys, std::size_t{c.indexer_head_dim} * 2,
         0);

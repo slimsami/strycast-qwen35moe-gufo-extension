@@ -27,9 +27,6 @@
 namespace strycast::hip {
 namespace {
 
-/// Target hidden-layer taps a DFlash2 draft may request: the Qwen3.8 27B draft
-/// uses 5, the Qwen3.6 35B-A3B draft 8. Each tap costs one hidden row.
-constexpr std::size_t kMaxTargetLayerTaps = 16;
 constexpr std::array<std::uint8_t, 8> kCompactSnapshotMagic = {
     'G', 'Q', 'K', 'V', 'S', 'N', 'P', '1'};
 constexpr std::uint32_t kCompactSnapshotVersion = 1;
@@ -545,7 +542,11 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
   }
 
   auto& state = usage.request_state_bytes;
-  CheckedAdd(KvBytes(config, max_context, policy), &state);
+  const auto declaration = DeclareState(config, max_context, policy);
+  const auto count = strycast::mem::DemandMapped() ? strycast::mem::StateBytes::kPages
+                                               : strycast::mem::StateBytes::kSize;
+  CheckedAdd(declaration.ContextBytes(count), &state);
+  CheckedAdd(declaration.Bytes(LoraScratchId(config), count), &scratch);
 
   CheckedAdd(RecurrentStateBytes(config, policy), &state);
   return usage;
@@ -561,10 +562,10 @@ strycast::mem::StateDeclaration QwenGpuArena::DeclareState(
   strycast::mem::StateDeclaration state(kKvTileRows);
   const std::size_t planes =
       CheckedMultiply(2, config.FullAttentionLayerCount());
-  // A config with no full-attention layers (recurrent layers only) has no
-  // K/V and declares no buffer: the core rejects a region without rows.
-  if (planes == 0)
+  if (planes == 0) {
+    (void)state.Fixed(kLoraScratchBytes);
     return state;
+  }
   (void)state.Context(
       {.row_bytes =
            token_major
@@ -580,6 +581,7 @@ strycast::mem::StateDeclaration QwenGpuArena::DeclareState(
   const auto& shape = state.buffer(0).shape;
   (void)CheckedMultiply(CheckedMultiply(shape.segments, shape.rows),
                         shape.row_bytes);
+  (void)state.Fixed(kLoraScratchBytes);
   return state;
 }
 
@@ -1049,9 +1051,10 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     if (!state_)
       throw std::runtime_error("Qwen K/V allocation failed: " + kv_error);
     account_ = state_->account();
-    // No region without full-attention layers; EnsureKvRows skips it.
-    if (config_.FullAttentionLayerCount() > 0) {
-      kv_region_ = state_->region(0);
+    // The first buffer is fixed scratch on recurrent-only stacks. A fixed
+    // buffer has no region and both K/V pointers stay null.
+    kv_region_ = state_->region(0);
+    if (kv_region_) {
       if (token_major_kv)
         d_attention_kv_f16 = kv_region_->data();
       else

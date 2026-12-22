@@ -22,6 +22,10 @@ namespace strycast::ext::qwen::qwen4exp {
 class WeightSource;
 }  // namespace strycast::ext::qwen::qwen4exp
 
+namespace strycast::models::qwen4exp::distributed {
+struct TpPartition;
+}  // namespace strycast::models::qwen4exp::distributed
+
 namespace strycast::models::qwen4exp::rocm {
 
 /// The expert formats and shape the routed F16 GEMMs (WMMA) read.
@@ -55,6 +59,11 @@ struct DeviceTensor {
   /// Uploader::HalfProjection): the dense F16 WMMA routes take it as they
   /// take Q8_0 weights, with F16 rows in place of the decoded codes.
   bool f16_projection{false};
+  /// The same F16 projection in 12.25 bits per weight, for one to eight token
+  /// rows (C12Weights in kernels.hpp); null where its K or its blocks do not
+  /// allow it.
+  void* c12{nullptr};
+  void* c12_side{nullptr};
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
   [[nodiscard]] const float* f32() const noexcept {
@@ -117,6 +126,12 @@ struct DeviceLayer {
   bool linear{false};
   /// The heads of this layer's GDN or attention block.
   MixerHeads heads;
+  /// Under TP, the GDN or attention block holds this rank's heads and ends in
+  /// a partial sum the ranks exchange.
+  bool mixer_split{false};
+  /// The shared expert holds this rank's share of its width; a whole one
+  /// (false under TP) is added on rank 0 only.
+  bool shexp_split{false};
   DeviceMixer hc_attn;
   DeviceMixer hc_ffn;
 
@@ -180,14 +195,16 @@ public:
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const core::GgufReader& reader,
       const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-      std::string* error_msg = nullptr);
+      std::string* error_msg = nullptr,
+      const distributed::TpPartition* partition = nullptr);
   /// Streams tensors from `source`'s regions; tensors with format_state go
   /// through WeightSource::Upload. `q8_token_embd` also keeps a Q8_0 copy of
   /// a BF16 token embedding (q8_token_embd()).
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const MtpWeights* mtp,
       ext::qwen::qwen4exp::WeightSource& source,
-      std::string* error_msg = nullptr, bool q8_token_embd = false);
+      std::string* error_msg = nullptr, bool q8_token_embd = false,
+      const distributed::TpPartition* partition = nullptr);
 
   const Config& config() const noexcept { return config_; }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
@@ -206,7 +223,7 @@ public:
   /// place; empty when the draft projects the full vocabulary.
   const DeviceTensor& draft_output() const noexcept { return draft_output_; }
   /// A two-bit sketch of a Q4_K draft_output() (SketchQ4K, 2.25 bits per
-  /// weight) and the two device counters its greedy draft head uses; null
+  /// weight) and the device counters its greedy draft heads use; null
   /// without one. It halves the bytes a greedy draft step's head reads.
   struct DraftSketch {
     const void* codes{nullptr};
@@ -278,6 +295,12 @@ public:
   /// The heads of every trunk layer; the session state of the trunk's GDN and
   /// attention layers has this geometry.
   const MixerHeads& trunk_heads() const noexcept { return trunk_heads_; }
+  /// This rank and the ranks the split weights are divided across; one rank
+  /// holds every weight.
+  [[nodiscard]] std::uint32_t tp_rank() const noexcept { return tp_rank_; }
+  [[nodiscard]] std::uint32_t tp_world_size() const noexcept {
+    return tp_world_size_;
+  }
   /// The heads of the draft KV: the MTP block's, or the trunk's when the
   /// drafter (DFlash2) has no MTP block.
   const MixerHeads& draft_heads() const noexcept {
@@ -302,7 +325,7 @@ private:
       const ModelWeights& weights, const MtpWeights* mtp,
       std::vector<core::GgufMappedRegion> shards, std::uint32_t trunk_shards,
       ext::qwen::qwen4exp::WeightSource* source, std::string* error_msg,
-      bool q8_token_embd);
+      bool q8_token_embd, const distributed::TpPartition* partition);
 
   Config config_;
   DeviceTensor token_embd_;
@@ -321,6 +344,8 @@ private:
   DeviceLayer mtp_;
   bool has_mtp_{false};
   MixerHeads trunk_heads_;
+  std::uint32_t tp_rank_{0};
+  std::uint32_t tp_world_size_{1};
   std::vector<void*> allocations_;
   std::size_t bytes_{0};
   std::size_t max_half_cols_{1};

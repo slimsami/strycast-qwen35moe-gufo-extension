@@ -153,7 +153,7 @@ void QwenGpuExecutor::Reset() noexcept {
   } catch (...) {
     reset_failure_ = std::current_exception();
   }
-  graph_executor_.Reset();
+  ResetGraphs();
 }
 
 std::unique_ptr<QwenGpuSnapshot> QwenGpuExecutor::SaveSnapshot(
@@ -173,7 +173,7 @@ void QwenGpuExecutor::ConfigureVision(
     prompt->rope.Validate(arena_.GetMaxContext());
   vision_input_.Configure(std::move(prompt), std::move(encoder), arena_.stream);
   if (previous != vision_input_.rope())
-    graph_executor_.Reset();
+    ResetGraphs();
 }
 
 void QwenGpuExecutor::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
@@ -189,7 +189,7 @@ void QwenGpuExecutor::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
   last_hidden_offset_ = 0;
   arena_.RestoreSnapshot(snapshot);
   vision_input_.RestoreLayout(snapshot.vision_layout_, arena_.stream);
-  graph_executor_.Reset();
+  ResetGraphs();
   restore.Commit(snapshot.ValidContext());
 }
 
@@ -209,7 +209,7 @@ void QwenGpuExecutor::RestoreCompactSnapshot(
   arena_.RestoreCompactSnapshot(payload, expected_valid_context);
   vision_input_.RestoreLayout(QwenGpuSnapshot::ReadRopeLayout(payload),
                               arena_.stream);
-  graph_executor_.Reset();
+  ResetGraphs();
   restore.Commit(expected_valid_context);
 }
 
@@ -218,7 +218,7 @@ void QwenGpuExecutor::SaveState(std::uint32_t valid_context) {
   replaying_ssm_state_ = false;
   arena_.SaveState(valid_context);
   if (arena_.BeginSsmReplayCapture()) {
-    graph_executor_.Reset();
+    ResetGraphs();
   }
   if (continuation_hooks_)
     continuation_hooks_->AfterSaveState();

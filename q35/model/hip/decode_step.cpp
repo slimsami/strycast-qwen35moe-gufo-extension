@@ -5,6 +5,7 @@
 #include <gufo/ext/experimental/dispatch_telemetry.hpp>
 #include <gufo/ext/experimental/hip_utils.hpp>
 #include <stdexcept>
+#include <utility>
 
 #include "q35/family/hip_common/attention_policy.hpp"
 #include "q35/family/kernels/ops.hpp"
@@ -164,7 +165,10 @@ void ExecuteDecodeStepImpl(QwenGpuArena& arena,
   const bool fuse_residual_norm =
       IsFusedResidualRMSNormQuantizeQ8_1Supported(hidden_size);
 
-  // 2. Layer stack
+  // 2. Layer stack. A residual add folds the norm that reads it when fused
+  // or steered: the next layer's input norm (or the output norm) is then
+  // already in `normed`.
+  bool normed_ready = false;
   for (std::uint32_t l = 0; l < config.num_layers; ++l) {
     const auto& layer = weights.layers[l];
     const auto route_plan = ResolveQwenLayerRoute(
@@ -172,15 +176,17 @@ void ExecuteDecodeStepImpl(QwenGpuArena& arena,
     const strycast::models::qwen::HipModuleContext module_ctx(
         static_cast<void*>(arena.stream), l, pos);
 
-    if (!fuse_residual_norm || l == 0) {
+    {
       // Pre-RMSNorm, routed through the norm module (HIP backend). Same
       // kernel, same args, same arena slices (d_hidden in, d_normed out);
       // behavior identical to the former inline `LaunchRMSNorm` call.
       // Later layers get it from the previous layer's fused residual add.
       const auto norm_view =
           strycast::models::qwen::MakeAttnNormView(layer, config);
-      strycast::models::qwen::NormForward(
-          module_ctx, norm_view, decode_scratch.hidden, decode_scratch.normed);
+      if (!std::exchange(normed_ready, false))
+        strycast::models::qwen::NormForward(module_ctx, norm_view,
+                                        decode_scratch.hidden,
+                                        decode_scratch.normed);
     }
 
     if (layer.is_full_attention) {
@@ -194,6 +200,12 @@ void ExecuteDecodeStepImpl(QwenGpuArena& arena,
           decode_scratch.normed.data(), ssm_scratch.qkv.data(),
           attention_scratch.k.data(), attention_scratch.v.data(),
           q_projection_size, kv_size, hidden_size, arena.stream);
+      if constexpr (Adapted)
+        AddInputs(*lora, l, decode_scratch.normed.data(), 1,
+                  {{kLoraAttnQ, ssm_scratch.qkv.data()},
+                   {kLoraAttnK, attention_scratch.k.data()},
+                   {kLoraAttnV, attention_scratch.v.data()}},
+                  arena.stream);
       // De-interleave Q and Gate from attn_q projection
       LaunchUnpackQG(ssm_scratch.qkv.data(), attention_scratch.q.data(),
                      ssm_scratch.gate.data(), config.num_attention_heads,
@@ -311,6 +323,14 @@ void ExecuteDecodeStepImpl(QwenGpuArena& arena,
           ssm_scratch.gate.data(), ssm_scratch.alpha.data(),
           ssm_scratch.beta.data(), hidden_size, ssm_qkv_size, ssm_inner_size,
           time_step_rank, arena.stream);
+      // The recurrence captures replay rows, so these add first.
+      if constexpr (Adapted)
+        AddInputs(*lora, l, decode_scratch.normed.data(), 1,
+                  {{kLoraSsmQkv, ssm_scratch.qkv.data()},
+                   {kLoraSsmGate, ssm_scratch.gate.data()},
+                   {kLoraSsmAlpha, ssm_scratch.alpha.data()},
+                   {kLoraSsmBeta, ssm_scratch.beta.data()}},
+                  arena.stream);
       LaunchSSMConvRecurrence(
           ssm_scratch.qkv.data(),
           static_cast<const float*>(layer.ssm_conv1d.data), recurrent_state,
@@ -328,11 +348,18 @@ void ExecuteDecodeStepImpl(QwenGpuArena& arena,
                  attention_scratch.output.data(), hidden_size, ssm_inner_size,
                  arena.stream);
     }
-    if constexpr (Adapted)
-      lora->Add(MixerSite(l), ssm_scratch.out.data(),
-                attention_scratch.output.data(), 1, arena.stream);
+    if constexpr (Adapted) {
+      lora->Add(LoraSite(l, kLoraMixerOut), ssm_scratch.out.data(),
+                attention_scratch.output.data(), 1, LowRankRegime::SmallRows,
+                arena.stream);
+    }
 
-    if (fuse_residual_norm) {
+    if (SteerResidualNorm(
+            lora, LoraSite(l, kLoraMixerOut), decode_scratch.hidden.data(),
+            attention_scratch.output.data(),
+            static_cast<const float*>(layer.ffn_norm.data),
+            decode_scratch.normed.data(), hidden_size, 1e-6F, arena.stream)) {
+    } else if (fuse_residual_norm) {
       LaunchFusedResidualRMSNorm(
           decode_scratch.hidden.data(), attention_scratch.output.data(),
           static_cast<const float*>(layer.ffn_norm.data),
@@ -358,40 +385,77 @@ void ExecuteDecodeStepImpl(QwenGpuArena& arena,
                             : compute_logits ? weights.output_norm.data
                                              : nullptr;
     // The MoE combine then joins that residual add as well.
-    const bool fuse_moe_combine =
-        fuse_residual_norm && next_norm != nullptr && config.IsMoE();
+    // An adapted plan reads the FFN output row, which the fused combine never
+    // writes.
+    const bool fuse_moe_combine = fuse_residual_norm && next_norm != nullptr &&
+                                  config.IsMoE() && lora == nullptr;
 
     // Fused SwiGLU FFN (dense) or routed MoE FFN
     if (config.IsMoE()) {
       ExecuteMoeDecodeStep(arena.stream, scratch.moe, layer, config,
                            decode_scratch.normed.data(), ffn_scratch.out.data(),
                            !fuse_moe_combine);
+    } else if (Adapted && HasFfnInputs(*lora, l)) {
+      const auto width = config.intermediate_size;
+      const auto* x = decode_scratch.normed.data();
+      auto* gate = ffn_scratch.gate.data();
+      auto* up = ffn_scratch.up.data();
+      LaunchGEMV(layer.ffn_gate.data, layer.ffn_gate.type, x, gate, width,
+                 hidden_size, arena.stream);
+      LaunchGEMV(layer.ffn_up.data, layer.ffn_up.type, x, up, width,
+                 hidden_size, arena.stream);
+      AddInputs(*lora, l, x, 1, {{kLoraFfnGate, gate}, {kLoraFfnUp, up}},
+                arena.stream);
+      LaunchBatchedSwiGLUActivation(gate, up, ffn_scratch.activation.data(),
+                                    nullptr, width, arena.stream);
+      LaunchGEMV(layer.ffn_down.data, layer.ffn_down.type,
+                 ffn_scratch.activation.data(), ffn_scratch.out.data(),
+                 hidden_size, width, arena.stream);
     } else {
-      // Non-fused FFN, routed through the module. Same fused SwiGLU kernel +
-      // same down GEMV as the former inline calls; behavior identical. The
-      // module reads the arena device spans (x = d_normed, act_scratch =
-      // d_ffn_act, out = d_ffn_out) directly.
       const auto ffn_view = strycast::models::qwen::MakeFfnView(layer, config);
       strycast::models::qwen::FfnForward(
           module_ctx, ffn_view, decode_scratch.normed, ffn_scratch.activation,
           ffn_scratch.activation, ffn_scratch.activation, ffn_scratch.out);
     }
-    if constexpr (Adapted)
-      lora->Add(DownSite(l), ffn_scratch.activation.data(),
-                ffn_scratch.out.data(), 1, arena.stream);
+    if constexpr (Adapted) {
+      lora->Add(LoraSite(l, kLoraFfnDown), ffn_scratch.activation.data(),
+                ffn_scratch.out.data(), 1, LowRankRegime::SmallRows,
+                arena.stream);
+    }
 
-    if (fuse_moe_combine) {
+    // Residual Add, with the norm that reads it when steered.
+    const std::uint32_t ffn_site = LoraSite(l, kLoraFfnDown);
+    const bool steered = lora != nullptr && lora->Steers(ffn_site);
+    if (steered && l + 1 < config.num_layers) {
+      const auto next_attn_norm =
+          strycast::models::qwen::MakeAttnNormView(weights.layers[l + 1], config);
+      normed_ready = SteerResidualNorm(
+          lora, ffn_site, decode_scratch.hidden.data(), ffn_scratch.out.data(),
+          static_cast<const float*>(next_attn_norm.weight.data),
+          decode_scratch.normed.data(), hidden_size, next_attn_norm.eps,
+          arena.stream);
+    } else if (steered && compute_logits) {
+      normed_ready = SteerResidualNorm(
+          lora, ffn_site, decode_scratch.hidden.data(), ffn_scratch.out.data(),
+          static_cast<const float*>(weights.output_norm.data),
+          decode_scratch.normed.data(), hidden_size, 1e-6F, arena.stream);
+    } else if (SteerResidual(lora, ffn_site, decode_scratch.hidden.data(),
+                             ffn_scratch.out.data(), 1, hidden_size,
+                             arena.stream)) {
+    } else if (fuse_moe_combine) {
       const auto& moe = scratch.moe;
       LaunchFusedMoeResidualRMSNorm(
           decode_scratch.hidden.data(), moe.down_e.data(), moe.weights.data(),
           moe.shexp_out.data(), moe.shexp_gate.data(), config.expert_used_count,
           static_cast<const float*>(next_norm), decode_scratch.hidden.data(),
           decode_scratch.normed.data(), hidden_size, 1e-6F, arena.stream);
+      normed_ready = true;
     } else if (fuse_residual_norm && next_norm != nullptr) {
       LaunchFusedResidualRMSNorm(
           decode_scratch.hidden.data(), ffn_scratch.out.data(),
           static_cast<const float*>(next_norm), decode_scratch.hidden.data(),
           decode_scratch.normed.data(), hidden_size, 1e-6F, arena.stream);
+      normed_ready = true;
     } else {
       strycast::models::qwen::ResidualAdd(module_ctx, decode_scratch.hidden,
                                       ffn_scratch.out);
@@ -407,13 +471,12 @@ void ExecuteDecodeStepImpl(QwenGpuArena& arena,
   }
 
   if (compute_logits) {
-    // 3. Final Output Norm (already applied by the last fused residual add)
-    if (!fuse_residual_norm) {
+    // 3. Final Output Norm (already applied by a fused or steered residual add)
+    if (!normed_ready)
       LaunchRMSNorm(decode_scratch.hidden.data(),
                     static_cast<const float*>(weights.output_norm.data),
                     decode_scratch.normed.data(), hidden_size, 1e-6F,
                     arena.stream);
-    }
 
     // 4. LM Head Logits GEMV on final token
     LaunchGEMV(weights.output.data, weights.output.type,
@@ -423,9 +486,9 @@ void ExecuteDecodeStepImpl(QwenGpuArena& arena,
     // 5. Parallel GPU Argmax
     LaunchBatchedGPUArgmax(decode_scratch.logits.data(), d_out_token, 1,
                            vocab_size, ffn_scratch.out, arena.stream);
-    if constexpr (Adapted)
-      CheckLoraLogits(decode_scratch.logits.data(), d_out_token, 1, vocab_size,
-                      arena.stream);
+    if (lora != nullptr)
+      lora->check_logits(decode_scratch.logits.data(), d_out_token, 1,
+                         vocab_size, arena.stream);
   }
 }
 
@@ -439,6 +502,18 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
   ExecuteDecodeStepImpl<false>(arena, weights, policy, token_id, pos,
                                compute_logits, recurrent_state, image_input,
                                nullptr);
+}
+void ExecuteSteeredDecodeStep(QwenGpuArena& arena,
+                              const models::QwenModelWeights& weights,
+                              const QwenExecutionPolicy& policy,
+                              tokenization::TokenId token_id, std::uint32_t pos,
+                              bool compute_logits,
+                              QwenRecurrentStateIo recurrent_state,
+                              models::qwen::vision::DeviceInput* image_input,
+                              const DeviceLoraPlan& steering) {
+  ExecuteDecodeStepImpl<false>(arena, weights, policy, token_id, pos,
+                               compute_logits, recurrent_state, image_input,
+                               &steering);
 }
 void ExecuteAdaptedDecodeStep(QwenGpuArena& arena,
                               const models::QwenModelWeights& weights,

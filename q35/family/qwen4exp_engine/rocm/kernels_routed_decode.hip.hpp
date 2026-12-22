@@ -2,9 +2,9 @@
 #ifndef GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_KERNELS_ROUTED_DECODE_HIP_HPP_
 #define GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_KERNELS_ROUTED_DECODE_HIP_HPP_
 
-// The routed expert weight blocks that kernels_gemm.hip.cpp's routed F16
-// GEMMs read: block sizes, row bytes and the decoders of one K16 half of a
-// block. Private to that unit, like kernels_common.hip.hpp.
+// The routed expert weight blocks that kernels_routed_gemm.hip.cpp's routed
+// F16 GEMMs read: block sizes, row bytes and the decoders of one K16 half of
+// a block. Private to that unit, like kernels_common.hip.hpp.
 
 #include "q35/family/qwen4exp_engine/rocm/iq_tables.hpp"
 #include "q35/family/qwen4exp_engine/rocm/kernels_common.hip.hpp"
