@@ -8,7 +8,7 @@ copyright and license terms:
 
 - llama.cpp / ggml: Copyright (c) 2023-2026 The ggml authors (MIT), in
   licenses/llama.cpp.txt. The adapted MMQ kernels are in
-  q35/fnext/kernels/rocm/mmq; see VENDOR.md there for the revision.
+  q35/family/qwen4exp_mmq; see VENDOR.md there for the revision.
 - Qwen reference chat templates: Alibaba Cloud / Qwen (Apache-2.0), in
   licenses/qwen.txt. Gufo implements a separate bounded renderer.
 - Strix Halo optimization ideas from MIT-licensed llama.cpp forks
