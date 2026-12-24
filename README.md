@@ -2,29 +2,28 @@
 
 A [Gufo](https://github.com/gufo-org/gufo) extension that serves
 **Qwen3.6-35B-A3B** and **Ornith 1.5 122B** (GGUF architecture `qwen35moe`) on
-AMD Strix Halo (gfx1151), with MTP and DFlash2 speculative decoding and an
-optional 8-bit KV cache. It is the 35B runner from
+AMD Strix Halo (gfx1151), with MTP and DFlash2 speculative decoding, image
+input and an optional 8-bit KV cache. It is the 35B runner from
 [Strycast](https://github.com/slimsami/strycast) packaged as an external
 extension, so stock Gufo can load it without a fork.
 
-**Status: community extension, not reviewed by Gufo maintainers.** This tree is
-generated from Strycast `88ca363e` and built against Gufo main `0fb50ce4`
-(`GUFO_REVISION`); greedy outputs are byte-identical to Strycast's. Linux and
-ROCm only: the providers need HIP.
+**Status: community extension, listed in Gufo's reviewed registry
+([gufo-org/gufo-extension](https://github.com/gufo-org/gufo-extension)).** This
+tree is generated from Strycast and built against the Gufo revision in
+`GUFO_REVISION` (v0.44.0, extension API 0.3.122). Linux and ROCm only: the
+providers need HIP.
 
 ## Install
 
-With a Gufo that has extension modules (main `0fb50ce4` or later, experimental,
-gufo#1077), installed with its SDK:
+With Gufo v0.44.0, installed with its SDK:
 
 ```sh
 gufo extension install https://github.com/slimsami/strycast-qwen35moe-gufo-extension@<commit>
 gufo extension list
 ```
 
-Pin a commit (or, after the next Strycast release, a tag). `install` builds the
-module locally with your Gufo's toolchain and warns that the code is not
-reviewed by Gufo; read it first.
+Pin a commit or a Strycast release tag. `install` builds the module locally
+with your Gufo's toolchain.
 
 You can also build it into Gufo:
 
@@ -51,20 +50,41 @@ Add `--kv-cache q8_0` to store the attention KV cache in 8 bits: about half
 the KV memory (2.34 GiB less per session at 262K), the same quality, and
 slightly faster decode at long context.
 
+### Images
+
+Both models take images in chat requests when their vision projector is given
+with `--mmproj` or sits beside the model as `mmproj-BF16.gguf`: unsloth's
+`mmproj-BF16.gguf` for Qwen3.6-35B-A3B, `mmproj-Ornith-1.5-122B-BF16.gguf` for
+Ornith.
+
+### Not supported
+
+LoRA and steering adapters: both models are mixtures of experts, and the
+runner rejects an adapter on them.
+
+## Benchmarks
+
+Measured with Gufo's model-bench on Strix Halo:
+[`docs/bench/benchmarks.json`](docs/bench/benchmarks.json) (Qwen3.6-35B-A3B,
+UD-Q4_K_XL and UD-Q8_K_XL, AR, DFlash2 and MTP) and
+[`docs/bench/ornith/benchmarks.json`](docs/bench/ornith/benchmarks.json)
+(Ornith 1.5 122B Q4_K_M, AR and MTP, one to eight users).
+
 The supported GGUFs, memory use and benchmarks are in Strycast's
 [35B guide](https://github.com/slimsami/strycast/tree/main/docs/models/qwen3.6-35b-a3b)
 and [Ornith guide](https://github.com/slimsami/strycast/tree/main/docs/models/ornith-1.5-122b).
 
 ## Checked
 
-On Strix Halo (ROCm 10.1), against Strycast `88ca363e` built with the same
-toolchain, greedy outputs are byte-identical, and speed is within noise:
-
-- 35B Q8 and Q4_K_M: plain, DFlash2 and MTP at 0, 8K and 32K context, and 1-4
-  concurrent users with DFlash2;
-- Ornith 1.5 122B Q4_K_M, plain and MTP;
-- `--kv-cache q8_0` (Q4_K_M, plain and DFlash2), both built in and installed
-  as a module with `gufo extension install`.
+Each port is checked on Strix Halo (ROCm 10.1) by installing the module into
+stock Gufo with `gufo extension install` and comparing it with Strycast's own
+build of the same code. For 0.5.0 (Gufo v0.42.0), the last such check, greedy
+outputs were byte-identical to Strycast's at the same speed: 35B Q8 plain,
+MTP, DFlash2 and `--kv-cache q8_0`, and Q4_K_M plain. Ornith 1.5 122B
+aborted on its first request from about 0.4.0 to 0.6.1 (the quantized decode
+route was built without its kernel); 0.6.2 fixes that, and Ornith was checked
+on 0.6.2 with text and image prompts. The benchmarks above are runs of the
+published code.
 
 ## How it is made
 
