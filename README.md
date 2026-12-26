@@ -70,6 +70,14 @@ UD-Q4_K_XL and UD-Q8_K_XL, AR, DFlash2 and MTP) and
 [`docs/bench/ornith/benchmarks.json`](docs/bench/ornith/benchmarks.json)
 (Ornith 1.5 122B Q4_K_M, AR and MTP, one to eight users).
 
+On Ornith, MTP (`--speculative mtp`, 2 draft tokens) gains little. With one
+or two users at short contexts it decodes up to about 20% faster than plain
+decoding (32.4 against 29.9 tok/s at depth 0); at 65,536 tokens or with four
+or more users it is no faster, and in a few cells it is slightly slower
+(repetitive text at 32,768 tokens: 22.8 against 24.6 tok/s). Serve Ornith
+without `--speculative` unless your traffic is mostly one user at short
+contexts. On the 35B, MTP and DFlash2 are clearly faster than plain decoding.
+
 The supported GGUFs, memory use and benchmarks are in Strycast's
 [35B guide](https://github.com/slimsami/strycast/tree/main/docs/models/qwen3.6-35b-a3b)
 and [Ornith guide](https://github.com/slimsami/strycast/tree/main/docs/models/ornith-1.5-122b).
